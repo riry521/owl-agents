@@ -419,10 +419,14 @@ const notProject = (fm: Readonly<Record<string, FrontmatterValue>>): boolean => 
 
 const posInt = (v: string): string | null => (/^[1-9]\d*$/u.test(v) ? null : "1 以上の整数");
 
+// Writers cut titles and summaries by code point (Array.from). Counting UTF-16 units here instead
+// would reject an emoji or rare-kanji title that the writer had already cut to the limit.
+const sized = (max: number) => (v: string): string | null => (v !== "" && Array.from(v).length <= max ? null : `1〜${max} 文字`);
+
 const KEY_RULES: Readonly<Record<PageKind, readonly KeyRule[]>> = {
   theme: [
-    { key: "id", check: ulid }, { key: "type", check: oneOf("theme") }, { key: "title", check: (v) => (v !== "" && v.length <= 30 ? null : "1〜30 文字") },
-    { key: "summary", check: (v) => (v !== "" && v.length <= 40 ? null : "1〜40 文字") }, { key: "scope", check: oneOf("project", "common") },
+    { key: "id", check: ulid }, { key: "type", check: oneOf("theme") }, { key: "title", check: sized(30) },
+    { key: "summary", check: sized(40) }, { key: "scope", check: oneOf("project", "common") },
     { key: "project_id", optional: notProject, check: ulid }, { key: "status", check: oneOf("active", "dormant", "archived") },
     { key: "integrated_hash", empty: true, check: hex64 }, { key: "integrated_at", empty: true, check: datetime },
     { key: "created", check: date }, { key: "updated", check: date },
@@ -446,11 +450,11 @@ const KEY_RULES: Readonly<Record<PageKind, readonly KeyRule[]>> = {
     { key: "created", check: date },
   ],
   clipping: [
-    { key: "id", check: ulid }, { key: "type", check: oneOf("clipping") }, { key: "title", check: (v) => (v !== "" && v.length <= 80 ? null : "1〜80 文字") },
+    { key: "id", check: ulid }, { key: "type", check: oneOf("clipping") }, { key: "title", check: sized(80) },
     { key: "source_url", when: (fm) => !(typeof fm.source_ref === "string" && fm.source_ref.trim() !== "") || "source_url" in fm, check: url },
     { key: "source_ref", optional: true, check: nonEmpty }, { key: "retrieved_at", check: datetime },
     { key: "retrieved_by", check: oneOf("research-recorder", "external", "owner", "migration") },
-    { key: "summary", check: (v) => (v !== "" && v.length <= 120 ? null : "1〜120 文字") }, { key: "created", check: date },
+    { key: "summary", check: sized(120) }, { key: "created", check: date },
   ],
 };
 

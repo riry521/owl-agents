@@ -101,3 +101,12 @@ test("project_id values 123 / not-a-ulid / [abc] are rejected for work-log, them
   const project = fixture("theme").replace(/^project_id: .*\n/mu, "");
   assert.ok(validatePage(parsePage(project), { writer: "owl" }).errors.some((e) => e.code === "missing_key" && e.key === "project_id"), "scope: project still requires it");
 });
+
+test("title and summary limits count characters, so emoji and rare-kanji values at the limit pass", () => {
+  const atLimit = parsePage(fixture("clipping")
+    .replace(/^title: .*$/mu, `title: ${"🎬".repeat(80)}`)
+    .replace(/^summary: .*$/mu, `summary: ${"𠮷".repeat(120)}`));
+  assert.deepEqual(validatePage(atLimit, { writer: "owl" }).errors, []);
+  const over = parsePage(fixture("clipping").replace(/^title: .*$/mu, `title: ${"🎬".repeat(81)}`));
+  assert.ok(validatePage(over, { writer: "owl" }).errors.some((e) => e.key === "title"));
+});
