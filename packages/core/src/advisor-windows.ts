@@ -141,6 +141,15 @@ export function replyPosition(db: Pick<CoreDatabase, "get">, conversationId: str
   ) ?? null;
 }
 
+/** A Project's window is listed when the Owner switched it on or a channel is bound to it. */
+const LISTED_PROJECT_SQL = `(p.advisor_window_enabled = 1
+         OR EXISTS (SELECT 1 FROM advisor_windows w JOIN advisor_channel_bindings b ON b.window_id = w.id WHERE w.project_id = p.id))`;
+
+/** Whether the Project's window shows in the window list, so talk handed to it can be seen. */
+export function isProjectWindowListed(db: Pick<CoreDatabase, "get">, projectId: string): boolean {
+  return db.get(`SELECT 1 FROM projects p WHERE p.id = ? AND ${LISTED_PROJECT_SQL}`, projectId) !== undefined;
+}
+
 /** General window first, then the Projects with the window switched on or a channel bound, in the Owner's saved order (unsaved ones after, by id), whether or not its window exists yet. */
 export function listAdvisorWindows(db: Pick<CoreDatabase, "all" | "get">, ownerId: string): AdvisorWindowSummary[] {
   const windows = db.all<WindowRow & { id: string }>(
@@ -149,8 +158,7 @@ export function listAdvisorWindows(db: Pick<CoreDatabase, "all" | "get">, ownerI
   );
   const projects = db.all<{ id: string; name: string }>(`SELECT p.id, p.name FROM projects p
       LEFT JOIN advisor_window_order o ON o.owner_id = ? AND o.window_key = p.id
-      WHERE p.advisor_window_enabled = 1
-         OR EXISTS (SELECT 1 FROM advisor_windows w JOIN advisor_channel_bindings b ON b.window_id = w.id WHERE w.project_id = p.id)
+      WHERE ${LISTED_PROJECT_SQL}
       ORDER BY o.position IS NULL, o.position ASC, p.id ASC`, ownerId);
   const bindings = db.all<AdvisorWindowChannel & { window_id: string }>(
     "SELECT window_id, provider, channel_id, display_name FROM advisor_channel_bindings ORDER BY provider",

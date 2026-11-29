@@ -60,17 +60,17 @@ const WORK_OPERATION_STATE_CODES = ["invalid_state_transition"];
 
 // Per type: coded errors that retrying cannot fix. A coded error not listed is retryable (Owl refused it before writing).
 const NOT_RETRYABLE_CODES: Readonly<Record<string, ReadonlySet<string>>> = Object.freeze({
-  create_work: new Set(["window_project_mismatch", "start_failed"]),
+  create_work: new Set(["start_failed"]),
   send_work_instruction: new Set(["work_cancelled", ...WORK_OPERATION_STATE_CODES]),
   update_work: new Set(WORK_OPERATION_STATE_CODES),
   pause_work: new Set(WORK_OPERATION_STATE_CODES),
   resume_work: new Set(WORK_OPERATION_STATE_CODES),
   cancel_work: new Set(WORK_OPERATION_STATE_CODES),
   delete_work: new Set(WORK_OPERATION_STATE_CODES),
-  move_work_to_project: new Set(["window_project_mismatch", "work_project_already_set", "work_has_active_agents", ...WORK_OPERATION_STATE_CODES]),
+  move_work_to_project: new Set(["work_project_already_set", "work_has_active_agents", ...WORK_OPERATION_STATE_CODES]),
   call_api: new Set(["blocked", "unavailable"]),
   send_file: new Set(["symlink_escape", "secret", "too_large", "unreadable", "no_folder", "unsupported_channel", "no_destination", "upload_rejected"]),
-  handoff_to_window: new Set(["no_project", "same_window"]),
+  handoff_to_window: new Set(["no_project", "same_window", "window_unavailable"]),
 });
 
 const WORK_OPERATION_TYPES: ReadonlySet<string> = new Set([

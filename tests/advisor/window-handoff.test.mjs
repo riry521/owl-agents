@@ -134,6 +134,20 @@ test("a handoff to the same window, a missing Project, or a bad payload only add
   assert.equal(db.all("SELECT id FROM messages WHERE source_message_id LIKE '%:handoff:%'").length, 0);
 });
 
+test("a handoff to a Project whose window is not listed is refused and opens no window", async (t) => {
+  const { db, core, addProject } = await setup(t);
+  const hidden = await addProject("Hidden");
+  const general = await core.ensureAdvisorWindow(ownerId, "general");
+  const send = (action) => core.advisorActions.persistAdvisorReply(general.conversation_id, "", createUlid(), { channel: "web" }, [action])
+    .then((messageId) => db.get("SELECT body FROM messages WHERE id = ?", messageId).body);
+  assert.equal(await send(handoff(hidden)), ADVISOR_TEXT.ja.handoffWindowUnavailable);
+  assert.equal(db.get("SELECT id FROM advisor_windows WHERE project_id = ?", hidden), undefined);
+  assert.equal(db.all("SELECT id FROM messages WHERE source_message_id LIKE '%:handoff:%'").length, 0);
+
+  await db.createWriteLane().transact((tx) => tx.run("UPDATE projects SET advisor_window_enabled = 1 WHERE id = ?", hidden));
+  assert.match(await send(handoff(hidden)), /続きはそちらで/);
+});
+
 const carriedBy = (db, summary) => db.get(
   "SELECT json_extract(metadata_json, '$.carried_by') AS c FROM messages WHERE json_extract(metadata_json, '$.summary') = ?",
   summary,
@@ -203,6 +217,7 @@ test("a legacy conversation without a window counts as the general window for ha
   const alpha = await addProject("Alpha");
   const general = await core.ensureAdvisorWindow(ownerId, "general");
   const target = await core.ensureAdvisorWindow(ownerId, alpha);
+  await db.createWriteLane().transact((tx) => tx.run("UPDATE projects SET advisor_window_enabled = 1 WHERE id = ?", alpha));
   await db.createWriteLane().transact((tx) => tx.run("UPDATE conversations SET advisor_window_id = NULL WHERE id = ?", general.conversation_id));
   const reply = (action) => core.advisorActions.persistAdvisorReply(general.conversation_id, "", createUlid(), { channel: "web" }, [action])
     .then((messageId) => db.get("SELECT body FROM messages WHERE id = ?", messageId).body);

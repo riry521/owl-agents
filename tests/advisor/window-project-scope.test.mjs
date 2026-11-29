@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { EXTERNAL_DATA_ATTR } from "../../packages/shared/dist/index.js";
-import { ADVISOR_TEXT } from "../../packages/core/dist/advisor-text.js";
 import { IndexInjector } from "../../packages/core/dist/memory/index-injector.js";
 import { createUlid } from "../../packages/db/dist/index.js";
 import { command, createTestCore } from "../helpers/core.mjs";
@@ -96,7 +95,7 @@ const createWorkAction = (title, projectId) => ({
   payload: { title, summary: `Do ${title}.`, size: "small", ...(projectId === undefined ? {} : { project_id: projectId }) },
 });
 
-test("create_work in a Project window goes into that Project; another project_id creates no Work", async (t) => {
+test("create_work in a Project window defaults to that Project; another project_id goes into that Project", async (t) => {
   const { db, core, addProject } = await setup(t);
   const alpha = await addProject("Alpha");
   const beta = await addProject("Beta");
@@ -111,9 +110,8 @@ test("create_work in a Project window goes into that Project; another project_id
     ["null", alpha], ["same", alpha], ["unset", alpha],
   ]);
 
-  const body = await reply([createWorkAction("elsewhere", beta)]);
-  assert.equal(db.get("SELECT id FROM works WHERE title = 'elsewhere'"), undefined);
-  assert.equal(body, ADVISOR_TEXT.ja.windowProjectMismatch("Alpha", "Beta"));
+  await reply([createWorkAction("elsewhere", beta)]);
+  assert.equal(db.get("SELECT project_id FROM works WHERE title = 'elsewhere'").project_id, beta);
 
   const unassigned = async (key) => (await core.createWork(command({ title: key, summary: "", size: "small", project_id: null }, key))).data.work_id;
   const move = (workId, projectId) => reply([{ type: "move_work_to_project", description: "move", payload: { work_id: workId, project_id: projectId } }]);
@@ -122,8 +120,8 @@ test("create_work in a Project window goes into that Project; another project_id
   await move(own, alpha);
   assert.equal(projectOf(own), alpha);
   const foreign = await unassigned("move-foreign");
-  assert.equal(await move(foreign, beta), ADVISOR_TEXT.ja.windowProjectMismatch("Alpha", "Beta"));
-  assert.equal(projectOf(foreign), null);
+  await move(foreign, beta);
+  assert.equal(projectOf(foreign), beta);
 });
 
 test("a Project window's turn lists only its Project's Works and backlog; the general window keeps the full lists", async (t) => {
@@ -146,10 +144,10 @@ test("a Project window's turn lists only its Project's Works and backlog; the ge
 
   const projectText = await turn(alphaWindow, "ask-alpha");
   assert.match(projectText, /<owl-project-window>/);
-  assert.doesNotMatch(projectText, /<owl-project-search>/);
+  assert.match(projectText, /<owl-project-search>/, "a Project window also gets every Project's id, to issue Works elsewhere");
   assert.match(projectText, /alpha-work/);
   assert.match(projectText, /alpha-problem/);
-  assert.doesNotMatch(projectText, /beta-work|beta-problem|Beta/);
+  assert.doesNotMatch(projectText, /beta-work|beta-problem/);
 
   const generalText = await turn(general, "ask-general");
   assert.match(generalText, /<owl-project-search>/);

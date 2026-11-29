@@ -71,7 +71,7 @@ const ADVISOR_SEND_FILE_INSTRUCTION = "Sending files: when the operator asks you
 
 const ADVISOR_WINDOW_HANDOFF_INSTRUCTION = [
   "Window handoff: when the talk does not fit this window, hand it over with {type:\"handoff_to_window\",description,payload:{project_id,summary}} in the owl-actions block. project_id is the id of the target Project's window, or null for the general window; the usable windows are listed in the per-turn blocks. summary (1 to 4,000 characters by default) is written in the Owner's words: what the Owner wants, what is decided, and what is still open.",
-  "In a Project window, hand another Project's talk to that Project's id, and talk that spans Projects or belongs to no Project to null. In the general window, talk about just one Project may be handed to that Project's window.",
+  "Any window may create Works in any Project, so a handoff is never needed just to issue a Work. Hand over only to a window listed as usable: Core refuses a Project whose window is not listed. A Project window may hand talk that spans Projects or belongs to no Project to null. In the general window, talk about just one Project may be handed to that Project's window.",
   "After handing over, tell the Owner briefly and do not continue that talk here. Core appends the result to your reply. Example: [{\"type\":\"handoff_to_window\",\"description\":\"課金の相談を引き継ぐ\",\"payload\":{\"project_id\":null,\"summary\":\"課金の仕組みを見直したい。方針は未定で、料金表の案を比べるところから。\"}}].",
 ].join(" ");
 

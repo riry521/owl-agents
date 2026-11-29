@@ -29,7 +29,7 @@ test("Work operations: coded errors are failed, state errors are not retryable, 
   }
   assert.equal(judge("send_work_instruction", "work_cancelled").retryable, false);
   assert.equal(judge("send_work_instruction", "work_reopen_required").retryable, true);
-  for (const code of ["window_project_mismatch", "work_project_already_set", "work_has_active_agents"]) {
+  for (const code of ["work_project_already_set", "work_has_active_agents"]) {
     assert.equal(judge("move_work_to_project", code).retryable, false, code);
   }
   assert.equal(judge("move_work_to_project", "project_not_found").retryable, true);
@@ -38,7 +38,6 @@ test("Work operations: coded errors are failed, state errors are not retryable, 
 test("create_work, call_api, handoff and curation follow the table", () => {
   assert.equal(judge("create_work", "invalid_payload").retryable, true);
   assert.equal(judge("create_work", "not_found").retryable, true);
-  assert.equal(judge("create_work", "window_project_mismatch").retryable, false);
   assert.equal(judge("create_work", "start_failed").retryable, false);
   assert.equal(judge("create_work", null).status, "unknown");
 
@@ -47,7 +46,7 @@ test("create_work, call_api, handoff and curation follow the table", () => {
   assert.deepEqual(judge("call_api", "result_unknown"), { status: "unknown", code: "result_unknown", retryable: false });
 
   assert.equal(judge("handoff_to_window", "invalid_payload").retryable, true);
-  for (const code of ["no_project", "same_window"]) assert.equal(judge("handoff_to_window", code).retryable, false, code);
+  for (const code of ["no_project", "same_window", "window_unavailable"]) assert.equal(judge("handoff_to_window", code).retryable, false, code);
   assert.equal(judge("handoff_to_window", null).status, "unknown");
 
   for (const type of ["run_librarian", "run_skill_curation", "run_rule_curation"]) {

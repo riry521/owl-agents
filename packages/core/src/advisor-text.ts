@@ -14,11 +14,11 @@ export interface AdvisorText {
   readonly rateLimited: (timing: "reset" | "retry" | "unknown", time: string | null) => string;
   readonly createIncomplete: string;
   readonly createBadProject: string;
-  readonly windowProjectMismatch: (windowProject: string, requestedProject: string) => string;
   readonly handoffDone: (targetName: string, channels: readonly string[]) => string;
   readonly handoffMessage: (fromName: string, summary: string) => string;
   readonly handoffNoProject: string;
   readonly handoffSameWindow: string;
+  readonly handoffWindowUnavailable: string;
   readonly handoffInvalid: string;
   readonly generalWindowName: string;
   readonly unknownCause: string;
@@ -158,11 +158,11 @@ export const ADVISOR_TEXT: Record<OwnerLanguage, AdvisorText> = {
     },
     createIncomplete: "⚠ Workの起票に失敗しました。AdvisorのWork内容が不足しているため、タイトル・概要・規模を確認して再依頼してください。",
     createBadProject: "⚠ Workの起票に失敗しました。プロジェクト指定を確認して再依頼してください。",
-    windowProjectMismatch: (windowProject, requestedProject) => `⚠ この窓は「${windowProject}」の専属です。「${requestedProject}」の話は handoff_to_window で「${requestedProject}」の窓に渡してください。`,
     handoffDone: (targetName, channels) => `「${targetName}」の窓に引き継ぎました。続きはそちらで話してください。${channels.length === 0 ? "" : `（${channels.join(" / ")}）`}`,
     handoffMessage: (fromName, summary) => `「${fromName}」の窓から引き継ぎました。\n\n${summary}`,
     handoffNoProject: "⚠ 引き継ぎ先のプロジェクトが見つかりません。",
     handoffSameWindow: "⚠ 同じ窓には引き継げません。",
+    handoffWindowUnavailable: "⚠ 引き継ぎ先のプロジェクトの窓は一覧に出ていないため、引き継げません。プロジェクトの設定で窓を表示するか、この窓で続けてください。",
     handoffInvalid: "⚠ 引き継ぎに失敗しました。引き継ぎ先と要点を確認して再依頼してください。",
     generalWindowName: "ジェネラリスト",
     unknownCause: "原因を確認できませんでした。",
@@ -259,11 +259,11 @@ export const ADVISOR_TEXT: Record<OwnerLanguage, AdvisorText> = {
     },
     createIncomplete: "⚠ Could not create the Work: the Advisor's Work details were incomplete. Check the title, summary, and size, then ask again.",
     createBadProject: "⚠ Could not create the Work: check the Project and ask again.",
-    windowProjectMismatch: (windowProject, requestedProject) => `⚠ This window is dedicated to "${windowProject}". Hand "${requestedProject}" over to the "${requestedProject}" window with handoff_to_window.`,
     handoffDone: (targetName, channels) => `Handed this over to the ${targetName} window. Please continue there.${channels.length === 0 ? "" : ` (${channels.join(" / ")})`}`,
     handoffMessage: (fromName, summary) => `Handed over from the "${fromName}" window.\n\n${summary}`,
     handoffNoProject: "⚠ The Project to hand over to was not found.",
     handoffSameWindow: "⚠ Cannot hand over to the same window.",
+    handoffWindowUnavailable: "⚠ The target Project's window is not shown in the window list, so the talk was not handed over. Show that window in the Project settings, or continue here.",
     handoffInvalid: "⚠ The handoff failed. Check the target and the summary, then ask again.",
     generalWindowName: "General",
     unknownCause: "The cause could not be determined.",

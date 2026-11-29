@@ -346,7 +346,7 @@ Pages: Board (work overview), Archive, Work detail, Settings (model config and p
 The Advisor page is split into windows, and each window has its own conversation.
 
 - **The general window** is named **Owl**. It is always there and is for questions about Owl as a whole. Its Slack and Discord channels are the ones you set under **Settings → Integrations**.
-- **A Project window** is for one Project. It is off by default.
+- **A Project window** is for one Project. It is off by default. A Work issued there goes into that Project unless another Project is named; Works for other Projects can be issued too.
 
 On a wide screen the window list is a sidebar on the left. On a narrow screen, press the window name at the top of the Advisor page to open the list as a sheet, then pick a window. The **Channels** button at the top handles per-window channels. In a Project window it shows the Slack and Discord channels bound to that window, and lets you create a channel, bind an existing channel ID, or rename a channel. In the general window (Owl) it offers none of these: it only says the channels are set under **Settings → Integrations**, with a link to Settings.
 

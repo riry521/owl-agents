@@ -23,7 +23,7 @@ export interface AdvisorProjectWindow {
 }
 
 /**
- * The block a Project window gets in place of the catalog of every Project: its own Project and
+ * The block a Project window gets in addition to the catalog of every Project: its own Project and
  * open backlog (newest first; the same filter as GET /backlog?project_id).
  */
 export function buildAdvisorProjectWindowInstruction(db: Pick<CoreDatabase, "all">, window: AdvisorProjectWindow): string {
@@ -38,8 +38,8 @@ export function buildAdvisorProjectWindowInstruction(db: Pick<CoreDatabase, "all
   );
   return [
     "<owl-project-window>",
-    "This window is dedicated to the Project below. Every Work you create goes into this Project, so leave project_id unset or set it to this id.",
-    "Talk about other Projects only to hand them over: pass them to that Project's window with handoff_to_window. Matters that span Projects or belong to no Project go to the general window with project_id null.",
+    "This window belongs to the Project below. A Work whose project_id is unset goes into this Project.",
+    "When a Work belongs to another Project, set its project_id to that Project's id from <owl-project-search>; you need not hand the talk over. Use handoff_to_window only to move a whole talk to a window listed as usable; talk that spans Projects or belongs to no Project may go to the general window with project_id null.",
     "Project (id, name, repository path, and base branch):",
     externalJsonBlock("owl-project-window-project", project[0] ?? null),
     `Open backlog of this Project (newest first, up to ${window.backlogLimit}):`,
@@ -49,5 +49,6 @@ export function buildAdvisorProjectWindowInstruction(db: Pick<CoreDatabase, "all
 }
 
 export function appendAdvisorProjectCatalog(text: string, db: Pick<CoreDatabase, "all">, window: AdvisorProjectWindow | null = null): string {
-  return `${text}\n\n${window ? buildAdvisorProjectWindowInstruction(db, window) : buildAdvisorProjectCatalogInstruction(db)}`;
+  const catalog = buildAdvisorProjectCatalogInstruction(db);
+  return window ? `${text}\n\n${buildAdvisorProjectWindowInstruction(db, window)}\n\n${catalog}` : `${text}\n\n${catalog}`;
 }

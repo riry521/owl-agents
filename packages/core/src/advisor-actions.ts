@@ -8,7 +8,7 @@ import { AdvisorSessionRuntime } from "./advisor-runtime.js";
 import { type CurationKind } from "./curation-runs.js";
 import { type CurationNoticeEntry } from "./curation-summary.js";
 import { advisorWindowSettings } from "./advisor-window-settings.js";
-import { ensureWebAccount } from "./advisor-windows.js";
+import { ensureWebAccount, isProjectWindowListed } from "./advisor-windows.js";
 import { GENERAL_WINDOW_KEY } from "@owl/shared/advisor-windows";
 import { formatRuntimeFailure } from "./error-display.js";
 import { ADVISOR_TEXT, workRef } from "./advisor-text.js";
@@ -101,6 +101,15 @@ export class AdvisorActions {
     const { project_id: projectId, summary } = parsed.value;
     if (projectId !== null && !this.host.db.get("SELECT id FROM projects WHERE id = ? AND owner_id = ?", projectId, source.owner_id)) {
       return fail("no_project", t.handoffNoProject, projectId);
+    }
+    // Handing off to a window the list does not show would bury the talk where the Owner cannot see it.
+    if (projectId !== null && !isProjectWindowListed(this.host.db, projectId)) {
+      const sourceProject = source.advisor_window_id
+        ? this.host.db.get<{ project_id: string | null }>("SELECT project_id FROM advisor_windows WHERE id = ?", source.advisor_window_id)?.project_id
+        : null;
+      return sourceProject === projectId
+        ? fail("same_window", t.handoffSameWindow, projectId)
+        : fail("window_unavailable", t.handoffWindowUnavailable, projectId);
     }
     const target = await this.host.ensureAdvisorWindow(source.owner_id, projectId ?? GENERAL_WINDOW_KEY);
     if (!target) return fail("no_project", t.handoffNoProject, projectId);
@@ -597,20 +606,15 @@ export class AdvisorActions {
     // Curations this reply started: their outcomes go out as one notice once all of them have ended.
     const finishedCurations: Promise<CurationNoticeEntry>[] = [];
     const t = ADVISOR_TEXT[ownerLanguage(this.host.db)];
-    // A Project window pins every Work it creates or moves to its own Project.
-    const windowProject = this.host.db.get<{ id: string; name: string }>(
-      `SELECT project.id, project.name
+    // A Project window's Works default to its own Project; an explicit project_id may name any Project.
+    const windowProject = this.host.db.get<{ id: string }>(
+      `SELECT project.id
          FROM conversations AS conversation
          JOIN advisor_windows AS window ON window.id = conversation.advisor_window_id
          JOIN projects AS project ON project.id = window.project_id
         WHERE conversation.id = ?`,
       conversationId,
     ) ?? null;
-    const mismatchNotice = (requestedProjectId: string): string =>
-      t.windowProjectMismatch(
-        windowProject!.name,
-        this.host.db.get<{ name: string }>("SELECT name FROM projects WHERE id = ?", requestedProjectId)?.name ?? requestedProjectId,
-      );
     const inheritedProject = windowProject?.id ?? this.host.db.get<{ project_id: string | null }>(
       `SELECT work.project_id
          FROM conversations AS conversation
@@ -689,11 +693,6 @@ export class AdvisorActions {
         if (!isAdvisorWorkOperationType(action.type)) continue;
         handledIndexes.add(index);
         if (recoveredIndexes.has(index)) continue;
-        const moveTarget = action.type === "move_work_to_project" ? action.payload?.project_id : undefined;
-        if (windowProject && typeof moveTarget === "string" && moveTarget.trim() !== windowProject.id) {
-          fail(index, action, "window_project_mismatch", mismatchNotice(moveTarget.trim()), { work_id: advisorWorkId(action.payload) ?? undefined });
-          continue;
-        }
         add(await this.runAdvisorWorkOperation(turnId, index, action, action.type, t));
         continue;
       }
@@ -725,10 +724,6 @@ export class AdvisorActions {
       const requestedProjectId = payload?.project_id;
       if (requestedProjectId !== undefined && requestedProjectId !== null && typeof requestedProjectId !== "string") {
         fail(index, action, "not_found", t.createBadProject, createDetails);
-        continue;
-      }
-      if (windowProject && typeof requestedProjectId === "string" && requestedProjectId !== windowProject.id) {
-        fail(index, action, "window_project_mismatch", mismatchNotice(requestedProjectId), createDetails);
         continue;
       }
       const projectId = typeof requestedProjectId === "string" ? requestedProjectId : inheritedProject;
