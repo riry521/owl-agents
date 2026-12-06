@@ -37,9 +37,10 @@ class FakeClock {
   }
 }
 
-/** Waits for the run started by the fake clock to finish its file and database work (not a time wait). */
+/** Waits for the run started by the fake clock to finish its file and database work. That work is real file I/O on the thread pool, which a fixed setImmediate loop outruns on a slow machine, so this yields with a short timer up to a generous deadline. */
 async function settled(done) {
-  for (let i = 0; i < 2000 && !done(); i += 1) await new Promise((resolve) => setImmediate(resolve));
+  const deadline = Date.now() + 30_000;
+  while (!done() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 2));
   assert.ok(done(), "the scheduled run finished");
 }
 

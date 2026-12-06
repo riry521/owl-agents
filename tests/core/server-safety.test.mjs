@@ -1135,7 +1135,8 @@ await running.shutdown(false, 5000);
 process.exit(0);`;
   try {
     const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
-      env: envWith({ OWL_DATA_DIR: dataDir }),
+      // The test checks log stamping only; the stub Provider keeps it independent of any installed claude CLI.
+      env: envWith({ OWL_DATA_DIR: dataDir, OWL_PROVIDER: "stub" }),
       encoding: "utf8",
       timeout: 60_000,
     });

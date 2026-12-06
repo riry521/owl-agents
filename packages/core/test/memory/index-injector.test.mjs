@@ -64,11 +64,14 @@ async function coreWithPages(t) {
   const core = new Core({ db, agentRunner, version: "t", owlRoot: root, dataDir: join(root, "data") });
   t.after(async () => { await core.stop({ force: true }); db.close(); await rm(root, { recursive: true, force: true }); });
   await core.start();
+  // The Project must not contain the data directory: otherwise no clone root outside every Project exists (CI has no ghq.root or ~/<dir> with clones) and the Designer/Worker runs fail before reaching the runner.
+  const projectDir = join(root, "project");
+  await mkdir(projectDir, { recursive: true });
   const now = new Date().toISOString();
   const lane = db.createWriteLane();
   await lane.transact((tx) => {
     tx.run("INSERT OR IGNORE INTO owners (id, display_name, created_at, updated_at) VALUES ('owner:default', 'Owner', ?, ?)", now, now);
-    tx.run("INSERT INTO projects (id, owner_id, name, canonical_path, base_branch, allowed_roots_json, verification_plan_json, worktree_prepare_argv_json, created_at, updated_at) VALUES (?, 'owner:default', 'ことり家計簿', ?, 'main', ?, '{}', '[]', ?, ?)", PROJECT_ID, root, JSON.stringify([root]), now, now);
+    tx.run("INSERT INTO projects (id, owner_id, name, canonical_path, base_branch, allowed_roots_json, verification_plan_json, worktree_prepare_argv_json, created_at, updated_at) VALUES (?, 'owner:default', 'ことり家計簿', ?, 'main', ?, '{}', '[]', ?, ?)", PROJECT_ID, projectDir, JSON.stringify([projectDir]), now, now);
     tx.run("INSERT INTO settings (key, owner_id, schema_version, value_json, updated_at) VALUES ('memory_mode', 'owner:default', 1, '\"pages\"', ?)", now);
   });
   await mkdir(join(root, "knowledge", "projects", "p"), { recursive: true });

@@ -16,3 +16,6 @@ rules:
   - id: advisor_no_full_suite_criteria
     kind: instruction
     text: "Work の受け入れ条件に「既存のテストがすべて通る」「全件の実行結果」など全件テストを書かないこと。全件の確認は Core が Work のブランチで行う。"
+  - id: advisor_criteria_inside_work_only
+    kind: instruction
+    text: "Work の受け入れ条件には、Work の中で合否を確かめられることだけを書くこと。Work の外の状態や作業に左右される確認は「目標:」に書く。"
