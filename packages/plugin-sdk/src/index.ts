@@ -6,7 +6,7 @@ export type {
   OwlPlugin,
 } from "./types";
 export { CoreClient, CoreRequestError, commandEnvelope, commandEnvelopeFor, newRequestId, type CorePage } from "./client";
-export { formatIntegrationError } from "./error-display";
+export { formatIntegrationError, formatConnectorError } from "./error-display";
 export { BasePlugin } from "./base-plugin";
 export { runPluginFromEnv, type RunPluginOptions } from "./run";
 export {

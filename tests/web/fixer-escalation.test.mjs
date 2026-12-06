@@ -54,7 +54,7 @@ function render(name, preset, api, capture) {
     '@/lib/remake-limits.mjs': remakeLimits,
     '@/lib/i18n': { useLocale: () => ({ t: (key) => key }) },
     '@/lib/api-client': { ApiRequestError: class ApiRequestError extends Error {}, ...api },
-    '@/lib/format': { roleDisplayName }, '@/lib/model-presets': { presetMatchesSettings: () => true },
+    '@/lib/format': { roleDisplayName }, '@/lib/model-presets': { presetMatchesSettings: () => true, roleTakesEffort: () => true },
     '@/lib/api-error-keys.mjs': { humanizeSettingsError: () => 'ERROR' },
     '@/components/OwnerInviteButton': { OwnerInviteButton: () => null }, '@/components/ModelPresetsBar': { ModelPresetsBar: () => null }, '@/components/FolderPickerDialog': { FolderPickerDialog: () => null },
     '@/components/AutoWorkEntryPanel': { AutoWorkEntryPanel: () => null },

@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 
 import { classifyIntent, createDecisionButtonId } from "../../packages/plugin-sdk/dist/shared/index.js";
 import { CoreRequestError } from "../../packages/plugin-sdk/dist/index.js";
 import { SlackConnector } from "../../packages/connector-slack/dist/index.js";
-import { DiscordConnector } from "../../packages/connector-discord/dist/index.js";
+import { DiscordConnector, downloadAttachment } from "../../packages/connector-discord/dist/index.js";
 
 const DECISION_ID = "01ARZ3NDEKTSV4RRFFQ6DECIS1";
 const freeTextDecision = { id: DECISION_ID, options: [], allow_free_text: true };
@@ -258,4 +263,202 @@ test("status_query only for explicit status commands and short status questions"
   ]) {
     assert.notEqual(classifyIntent({ text }, []).kind, "status_query", text);
   }
+});
+
+// --- A connector failure names the side it came from: Slack / Discord or Owl --
+
+const discordJs = createRequire(new URL("../../packages/connector-discord/package.json", import.meta.url))("discord.js");
+
+const sdkError = (code, message) => Object.assign(new Error(message), { code });
+const notReadyError = () => sdkError("slack_socket_mode_no_reply_received_error", "Failed to send a WebSocket message as the client is not ready");
+
+function slackForErrors() {
+  const connector = new SlackConnector({
+    botToken: "xoxb-error-source-test",
+    appToken: "xapp-error-source-test",
+    conversationChannelId: "C-CONVERSATION",
+    notificationChannelId: "C-NOTIFICATIONS",
+    coreApiBase: "http://127.0.0.1:1/api/v1",
+    accountId: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+  });
+  const posts = [];
+  connector.core.language = async () => "ja";
+  connector.web = { chat: { postMessage: async (message) => { posts.push(message.text); return { ok: true }; } } };
+  return { connector, posts };
+}
+
+function muteConsole(t) {
+  for (const method of ["log", "warn", "error"]) t.mock.method(console, method, () => {});
+}
+
+test("Slack SDK failures are reported as Slack's, not as a failure to reach Owl", async (t) => {
+  muteConsole(t);
+  for (const error of [notReadyError(), sdkError("slack_webapi_request_error", "A request error occurred: read ECONNRESET")]) {
+    const { connector, posts } = slackForErrors();
+    await connector.reportEventError(error);
+    await connector.reportMessageError("C-CONVERSATION", error);
+    assert.equal(posts.length, 2);
+    for (const text of posts) assert.match(text, /^⚠ Slackへ接続できませんでした/u);
+  }
+});
+
+test("a failed request to Owl is still reported as a failure to reach Owl", async (t) => {
+  muteConsole(t);
+  const { connector, posts } = slackForErrors();
+  // The real CoreClient against a closed port: the error is the one production sees.
+  const refused = await connector.core.request("/decisions").then(() => assert.fail("Core must be unreachable"), (error) => error);
+  assert.equal(refused.code, "ECONNREFUSED");
+  await connector.reportEventError(sdkError("ECONNRESET", "read ECONNRESET"));
+  await connector.reportMessageError("C-CONVERSATION", sdkError("ECONNRESET", "socket hang up"));
+  assert.equal(posts.length, 2);
+  for (const text of posts) assert.match(text, /^⚠ Owlへ接続できませんでした/u);
+  await connector.reportMessageError("C-CONVERSATION", refused);
+  assert.match(posts[2], /^⚠ Owl(?:へ接続できませんでした|の処理に失敗しました)/u);
+});
+
+test("Discord SDK and network failures are reported as Discord's, Owl failures as Owl's", async (t) => {
+  muteConsole(t);
+  const connector = new DiscordConnector({
+    botToken: "discord-error-source-test",
+    conversationChannelId: "D-CONVERSATION",
+    notificationChannelId: "D-NOTIFICATIONS",
+    coreApiBase: "http://127.0.0.1:1/api/v1",
+    accountId: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+  });
+  connector.core.language = async () => "ja";
+  const posts = [];
+  const message = { channel: { isTextBased: () => true, send: async ({ content }) => { posts.push(content); } } };
+  const discordErrors = [
+    new discordJs.DiscordAPIError({ code: 50013, message: "Missing Permissions" }, 50013, 403, "POST", "https://discord.invalid", {}),
+    new discordJs.HTTPError(503, "Service Unavailable", "POST", "https://discord.invalid", {}),
+    new TypeError("fetch failed"),
+    sdkError("UND_ERR_CONNECT_TIMEOUT", "Connect Timeout Error"),
+  ];
+  const dir = await mkdtemp(join(tmpdir(), "owl-error-source-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.mock.method(globalThis, "fetch", async () => new Response("", { status: 503 }));
+  discordErrors.push(await downloadAttachment({ id: "A1", name: "a.txt", url: "https://discord.invalid/a.txt" }, dir)
+    .then(() => assert.fail("the download must fail"), (error) => error));
+  for (const error of discordErrors) await connector.reportMessageError(message, error);
+  assert.equal(posts.length, discordErrors.length);
+  for (const text of posts) assert.match(text, /^⚠ Discord(?:へ|の)/u);
+
+  posts.length = 0;
+  await connector.reportMessageError(message, new CoreRequestError(500, "internal_error", "boom"));
+  await connector.reportMessageError(message, sdkError("ECONNRESET", "read ECONNRESET"));
+  assert.match(posts[0], /^⚠ Owlの処理に失敗しました/u);
+  assert.match(posts[1], /^⚠ Owlへ接続できませんでした/u);
+});
+
+/** Core at its HTTP boundary: the open Decisions close once answered. Records every write. */
+async function fakeCore(t) {
+  const core = { open: [], writes: [], failInbound: false };
+  const server = createServer((request, response) => {
+    const chunks = [];
+    request.on("data", (chunk) => chunks.push(chunk));
+    request.on("end", () => {
+      const path = new URL(request.url, "http://core").pathname.replace("/api/v1", "");
+      let status = 200;
+      let body = { data: {} };
+      if (request.method === "POST") {
+        core.writes.push({ path, body: JSON.parse(Buffer.concat(chunks).toString()) });
+        if (path.endsWith("/answer")) core.open = [];
+        if (path === "/inbound/messages" && core.failInbound) {
+          status = 500;
+          body = { error: { code: "internal_error", message: "boom" } };
+        }
+      } else if (path === "/decisions") body = { data: core.open, cursor: null, has_more: false };
+      else if (path === "/settings/language") body = { data: { language: "ja" } };
+      else if (path === "/advisor/channel-bindings") body = { data: { bindings: [] } };
+      else if (path === "/events") body = { data: { events: [], cursor: "0", has_more: false } };
+      else { status = 404; body = { error: { code: "not_found", message: path } }; }
+      response.writeHead(status, { "content-type": "application/json" });
+      response.end(JSON.stringify(body));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  core.apiBase = `http://127.0.0.1:${server.address().port}/api/v1`;
+  return core;
+}
+
+test("Slack: a failed ack is only logged, a message or button press is handled once, and Slack's redelivery is skipped", async (t) => {
+  muteConsole(t);
+  const core = await fakeCore(t);
+  const connector = new SlackConnector({
+    botToken: "xoxb-ack-test",
+    appToken: "xapp-ack-test",
+    conversationChannelId: "C-CONVERSATION",
+    notificationChannelId: "C-NOTIFICATIONS",
+    coreApiBase: core.apiBase,
+    accountId: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+  });
+  // Only Slack's two clients are replaced; the connector and its CoreClient run as they are.
+  const posts = [];
+  const handlers = {};
+  connector.web = { chat: { postMessage: async (message) => { posts.push(message.text); return { ok: true }; } } };
+  connector.socket = { on: (name, handler) => { handlers[name] = handler; }, start: async () => {}, disconnect: async () => {} };
+  await connector.start();
+  t.after(() => connector.stop());
+  const failedAck = async () => { throw notReadyError(); };
+  const ack = async () => {};
+  const event = { channel: "C-CONVERSATION", user: "U1", text: "hello", ts: "1.000001" };
+  /** The writes and posts since the last call. */
+  const output = () => ({ writes: core.writes.splice(0).map(({ path }) => path), posts: posts.splice(0) });
+  const answered = `/decisions/${optionDecision.id}/answer`;
+
+  // The bot's own notification arrives as an event too.
+  await handlers.message({ event: { ...event, bot_id: "B1" }, ack: failedAck });
+  assert.deepEqual(output(), { writes: [], posts: [] });
+
+  for (const delivery of [failedAck, failedAck, ack]) await handlers.message({ event, ack: delivery });
+  assert.equal(core.writes[0].body.text, "hello");
+  assert.deepEqual(output(), { writes: ["/inbound/messages"], posts: [] });
+
+  core.open = [optionDecision];
+  const typed = { ...event, text: "回答: 承認", ts: "2.000001" };
+  for (const delivery of [failedAck, ack]) await handlers.message({ event: typed, ack: delivery });
+  assert.equal(core.writes[0].body.payload.option_key, "approve");
+  let result = output();
+  assert.deepEqual(result.writes, [answered]);
+  assert.equal(result.posts.length, 1);
+  assert.match(result.posts[0], /受け付けました/u);
+
+  core.open = [optionDecision];
+  const press = {
+    type: "block_actions",
+    trigger_id: "T1",
+    actions: [{ action_id: createDecisionButtonId(optionDecision.id, 0), value: "approve" }],
+    user: { id: "U1" },
+    channel: { id: "C-NOTIFICATIONS" },
+    message: { ts: "3.000001" },
+  };
+  for (const delivery of [failedAck, failedAck, ack]) await handlers.interactive({ body: press, ack: delivery });
+  assert.equal(core.writes[0].body.payload.option_key, "approve");
+  result = output();
+  assert.deepEqual(result.writes, [answered]);
+  assert.equal(result.posts.length, 1);
+  assert.match(result.posts[0], /承認/u);
+  assert.doesNotMatch(result.posts[0], /⚠/u);
+
+  // A message whose handling failed is taken again when Slack redelivers it.
+  core.failInbound = true;
+  await handlers.message({ event: { ...event, ts: "4.000001" }, ack: failedAck });
+  core.failInbound = false;
+  await handlers.message({ event: { ...event, ts: "4.000001" }, ack });
+  result = output();
+  assert.deepEqual(result.writes, ["/inbound/messages", "/inbound/messages"]);
+  assert.equal(result.posts.length, 1);
+  assert.match(result.posts[0], /^⚠ Owlの処理に失敗しました/u);
+
+  // So is a failed button press: the first one finds no open Decision.
+  const retried = { ...press, trigger_id: "T2" };
+  await handlers.interactive({ body: retried, ack: failedAck });
+  core.open = [optionDecision];
+  await handlers.interactive({ body: retried, ack });
+  result = output();
+  assert.deepEqual(result.writes, [answered]);
+  assert.equal(result.posts.length, 2);
+  assert.match(result.posts[0], /^⚠ /u);
+  assert.doesNotMatch(result.posts[1], /⚠/u);
 });

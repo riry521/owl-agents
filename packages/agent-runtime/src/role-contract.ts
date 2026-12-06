@@ -161,6 +161,8 @@ export interface RolePromptSlots {
   readonly language: OwnerLanguage;
   /** Named input blocks, always the same names in the same order per role and mode. */
   readonly inputs: readonly { readonly name: string; readonly value: unknown }[];
+  /** Write the input JSON without indentation, for an input that does not fit its size limit. */
+  readonly compactInputs?: boolean;
 }
 
 /**
@@ -223,7 +225,7 @@ export function renderRolePrompt(slots: RolePromptSlots): string {
     ].join("\n"),
     ["## Output fields", ...renderFieldReference(slots.output), ...slots.outputRules].join("\n"),
     ["## Output language", outputLanguageInstruction(slots.language)].join("\n"),
-    [ROLE_INPUT_HEADINGS.section, ...slots.inputs.map((input) => `${ROLE_INPUT_HEADINGS.input}${renderRoleInputName(input.name)}\n${JSON.stringify(input.value, null, 2)}`)].join("\n\n"),
+    [ROLE_INPUT_HEADINGS.section, ...slots.inputs.map((input) => `${ROLE_INPUT_HEADINGS.input}${renderRoleInputName(input.name)}\n${JSON.stringify(input.value, null, slots.compactInputs ? 0 : 2)}`)].join("\n\n"),
   ].join("\n\n");
 }
 

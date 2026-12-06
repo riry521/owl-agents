@@ -14,16 +14,19 @@ import { command as envelope, createTestCore } from "../helpers/core.mjs";
 import { OutboundGuard } from "../../packages/core/dist/outbound-guard.js";
 import { GuardTokenRegistry } from "../../apps/server/dist/guard-tokens.js";
 
-function runHook({ role = "worker", apiBase, tokenFile, toolName, toolInput, cwd, owlRoot, nodeOptions, agentType }) {
+/** Short guard check limits, so an unreachable guard is denied without waiting for the default deadline. */
+const SHORT_GUARD_LIMITS = { OWL_GUARD_CHECK_TIMEOUT_MS: "300", OWL_GUARD_CHECK_DEADLINE_MS: "1500" };
+
+function runHook({ role = "worker", apiBase, tokenFile, toolName, toolInput, cwd, owlRoot, nodeOptions, agentType, extraEnv, args = [], input }) {
   return new Promise((resolve, reject) => {
-    const env = { ...process.env, OWL_AGENT_ROLE: role, OWL_GUARD_API_BASE: apiBase, OWL_AGENT_CWD: cwd };
+    const env = { ...process.env, OWL_AGENT_ROLE: role, OWL_GUARD_API_BASE: apiBase, OWL_AGENT_CWD: cwd, ...extraEnv };
     if (nodeOptions) env.NODE_OPTIONS = nodeOptions;
     if (owlRoot === undefined) delete env.OWL_ROOT;
     else env.OWL_ROOT = owlRoot;
     delete env.OWL_GUARD_TOKEN;
     if (tokenFile === undefined) delete env.OWL_GUARD_TOKEN_FILE;
     else env.OWL_GUARD_TOKEN_FILE = tokenFile;
-    const child = spawn(process.execPath, [path.resolve("apps/server/dist/permission-hook.js")], {
+    const child = spawn(process.execPath, [path.resolve("apps/server/dist/permission-hook.js"), ...args], {
       env,
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -33,7 +36,7 @@ function runHook({ role = "worker", apiBase, tokenFile, toolName, toolInput, cwd
     child.stderr.on("data", (chunk) => stderr.push(chunk));
     child.once("error", reject);
     child.once("close", (code) => resolve({ code, stdout: Buffer.concat(stdout).toString("utf8"), stderr: Buffer.concat(stderr).toString("utf8") }));
-    child.stdin.end(JSON.stringify({ hook_event_name: "PreToolUse", tool_name: toolName, tool_input: toolInput, cwd, ...(agentType === undefined ? {} : { agent_type: agentType }) }));
+    child.stdin.end(JSON.stringify(input ?? { hook_event_name: "PreToolUse", tool_name: toolName, tool_input: toolInput, cwd, ...(agentType === undefined ? {} : { agent_type: agentType }) }));
   });
 }
 
@@ -174,6 +177,7 @@ test("PreToolUse hook enforces the live RuleStore API and fails closed when it i
     cwd: root,
     toolName: "Bash",
     toolInput: { command: "echo safe" },
+    extraEnv: SHORT_GUARD_LIMITS,
   });
   assert.equal(offline.code, 0);
   assert.equal(JSON.parse(offline.stdout).hookSpecificOutput.permissionDecision, "deny");
@@ -186,8 +190,105 @@ test("PreToolUse hook enforces the live RuleStore API and fails closed when it i
     cwd: root,
     toolName: "mcp__serena__read_file",
     toolInput: { relative_path: "src/index.ts" },
+    extraEnv: SHORT_GUARD_LIMITS,
   });
   assert.equal(JSON.parse(offlineMcpPath.stdout).hookSpecificOutput.permissionDecision, "deny");
+});
+
+/** Runs the hook against a stand-in guard; `answer(attempt, request, response)` decides what each request gets. */
+async function runHookAgainstGuard(t, answer, extraEnv, hookOptions) {
+  const root = await tempDir(t, "owl-guard-retry-");
+  const tokenFile = path.join(root, "guard-token");
+  await writeFile(tokenFile, "token", { mode: 0o600 });
+  const bodies = [];
+  const server = http.createServer((request, response) => {
+    const chunks = [];
+    request.on("data", (chunk) => chunks.push(chunk));
+    request.on("end", () => {
+      bodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      answer(bodies.length, request, response);
+    });
+  });
+  try {
+    await new Promise((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
+  } catch (error) {
+    if (error?.code === "EPERM" || error?.code === "EACCES") return null;
+    throw error;
+  }
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const started = Date.now();
+  const result = await runHook({ apiBase: `http://127.0.0.1:${server.address().port}`, tokenFile, cwd: root, toolName: "Bash", toolInput: { command: "echo safe" }, extraEnv, ...hookOptions?.(root) });
+  return { ...result, bodies, elapsedMs: Date.now() - started };
+}
+
+const sendGuardData = (response, data) => response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data }));
+
+test("PreToolUse hook retries a guard check that times out or loses the connection, with the same ids", async (t) => {
+  const failures = {
+    "no response": () => {},
+    "dropped connection": (request) => request.socket.destroy(),
+    "stalled body": (_request, response) => response.writeHead(200, { "content-type": "application/json" }).write("{"),
+  };
+  for (const [name, fail] of Object.entries(failures)) {
+    const result = await runHookAgainstGuard(t, (attempt, request, response) => {
+      if (attempt === 1) fail(request, response);
+      else sendGuardData(response, { allowed: true });
+    }, { OWL_GUARD_CHECK_TIMEOUT_MS: "500", OWL_GUARD_CHECK_DEADLINE_MS: "10000" });
+    if (!result) return t.skip("localhost listen is unavailable");
+    assert.equal(result.code, 0, name);
+    assert.equal(result.stdout, "", name);
+    assert.ok(result.bodies.length >= 2, name);
+    for (const body of result.bodies) {
+      assert.equal(body.request_id, result.bodies[0].request_id, name);
+      assert.equal(body.idempotency_key, result.bodies[0].idempotency_key, name);
+    }
+  }
+});
+
+test("PreToolUse hook does not retry a guard that answers with an HTTP error, a refusal or an unreadable body", async (t) => {
+  const cases = [
+    [(response) => response.writeHead(500).end(), /returned HTTP 500/u],
+    [(response) => sendGuardData(response, { allowed: false, message: "blocked by rule" }), /blocked by rule/u],
+    [(response) => response.writeHead(200, { "content-type": "application/json" }).end("not json"), /could not be reached/u],
+  ];
+  for (const [answer, reason] of cases) {
+    const result = await runHookAgainstGuard(t, (_attempt, _request, response) => answer(response));
+    if (!result) return t.skip("localhost listen is unavailable");
+    const output = JSON.parse(result.stdout).hookSpecificOutput;
+    assert.equal(output.permissionDecision, "deny");
+    assert.match(output.permissionDecisionReason, reason);
+    assert.equal(result.bodies.length, 1, String(reason));
+  }
+});
+
+test("PreToolUse hook denies once the overall deadline passes without an answer", async (t) => {
+  const result = await runHookAgainstGuard(t, () => {}, SHORT_GUARD_LIMITS);
+  if (!result) return t.skip("localhost listen is unavailable");
+  const output = JSON.parse(result.stdout).hookSpecificOutput;
+  assert.equal(output.permissionDecision, "deny");
+  assert.match(output.permissionDecisionReason, /could not be reached/u);
+  assert.ok(result.bodies.length >= 2);
+  // Far below the default deadline, with room for a slow node start.
+  assert.ok(result.elapsedMs < 15_000, `${result.elapsedMs}ms`);
+});
+
+test("the agy hook retries an unanswered guard and denies in agy's shape once the deadline passes", async (t) => {
+  const probeDir = await tempDir(t, "owl-agy-probe-");
+  // An open probe: the call is judged as part of the task.
+  await writeFile(path.join(probeDir, "open"), "");
+  const result = await runHookAgainstGuard(t, () => {}, { ...SHORT_GUARD_LIMITS, OWL_AGY_PROBE_DIR: probeDir }, (cwd) => ({
+    args: ["--agy"],
+    input: { hookEventName: "PreToolUse", cwd, toolCall: { name: "run_command", args: { CommandLine: "echo safe" } } },
+  }));
+  if (!result) return t.skip("localhost listen is unavailable");
+  const output = JSON.parse(result.stdout);
+  assert.deepEqual(Object.keys(output).sort(), ["decision", "reason"]);
+  assert.equal(output.decision, "deny");
+  assert.match(output.reason, /could not be reached/u);
+  assert.ok(result.bodies.length >= 2);
 });
 
 test("PreToolUse hook allows tool calls without path or command arguments without asking the guard", async () => {

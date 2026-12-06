@@ -9,7 +9,7 @@ import {
   type Interaction,
   type MessageCreateOptions,
 } from "discord.js";
-import { CoreClient, commandEnvelope, formatIntegrationError } from "@owl/plugin-sdk";
+import { CoreClient, commandEnvelope, formatConnectorError } from "@owl/plugin-sdk";
 import {
   routeInboundMessage,
   answerDecisionButton,
@@ -91,7 +91,7 @@ export class DiscordConnector {
     this.client.on(Events.InteractionCreate, (interaction) => {
       if (!interaction.isButton()) return;
       void this.handleButtonInteraction(interaction).catch((err) =>
-        console.error(`[discord] interaction handler error: ${formatIntegrationError("Owl", err)}`, err)
+        console.error(`[discord] interaction handler error: ${formatConnectorError("Discord", err)}`, err)
       );
     });
 
@@ -186,8 +186,8 @@ export class DiscordConnector {
       // Keep the interaction answered even when pending-list/Core I/O fails.
       // Do not call reply after deferReply; the flags also cover a Discord
       // client error that happened after the acknowledgement reached Discord.
-      const message = formatIntegrationError("Owl", error, await this.core.language());
-      console.error(`[discord] decision interaction failed: ${formatIntegrationError("Owl", error, "en")}`, error);
+      const message = formatConnectorError("Discord", error, await this.core.language());
+      console.error(`[discord] decision interaction failed: ${formatConnectorError("Discord", error, "en")}`, error);
       if (acknowledged || interaction.deferred || interaction.replied) {
         await interaction.editReply({ content: `⚠ ${message}` }).catch((replyError) =>
           console.error("[discord] Could not post the decision failure message:", replyError));
@@ -371,15 +371,15 @@ export class DiscordConnector {
   }
 
   private async reportMessageError(message: Message, error: unknown): Promise<void> {
-    const safe = formatIntegrationError("Owl", error, await this.core.language());
-    console.error(`[discord] Message processing failed: ${formatIntegrationError("Owl", error, "en")}`, error);
+    const safe = formatConnectorError("Discord", error, await this.core.language());
+    console.error(`[discord] Message processing failed: ${formatConnectorError("Discord", error, "en")}`, error);
     await this.sendNativeMessage(message, `⚠ ${safe}`).catch((postError) =>
       console.error("[discord] Could not post the failure message:", postError));
   }
 
   private async reportChannelError(channelId: string, error: unknown): Promise<void> {
-    const safe = formatIntegrationError("Owl", error, await this.core.language());
-    console.error(`[discord] Channel processing failed: ${formatIntegrationError("Owl", error, "en")}`, error);
+    const safe = formatConnectorError("Discord", error, await this.core.language());
+    console.error(`[discord] Channel processing failed: ${formatConnectorError("Discord", error, "en")}`, error);
     try {
       const channel = await this.client.channels.fetch(channelId);
       if (channel && channel.isTextBased() && "send" in channel) {
@@ -391,8 +391,7 @@ export class DiscordConnector {
   }
 
   private async reportEventError(error: unknown): Promise<void> {
-    const safe = formatIntegrationError("Owl", error);
-    console.error(`[discord] Event processing failed: ${safe}`, error);
+    console.error(`[discord] Event processing failed: ${formatConnectorError("Discord", error, "en")}`, error);
     for (const channelId of this.conversationChannelIds) {
       await this.reportChannelError(channelId, error);
     }

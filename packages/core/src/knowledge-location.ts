@@ -77,6 +77,12 @@ export interface KnowledgeLocationOptions {
   readonly pollIntervalMs?: number;
   readonly unavailablePollIntervalMs?: number;
   readonly probeTimeoutMs?: number;
+  /** How many times a timed-out probe is repeated before an available location is declared lost. Defaults to 2; 0 never repeats. */
+  readonly probeRetries?: number;
+  /** Pause before each repeated probe. Defaults to 2 seconds. */
+  readonly probeRetryDelayMs?: number;
+  /** How long `waitUntilAvailable` sits out an outage, counted from when the storage was lost. Defaults to 5 minutes; 0 never waits. */
+  readonly waitLimitMs?: number;
   readonly onAvailable?: () => void | Promise<void>;
   readonly onUnavailable?: (reason: KnowledgeUnavailableReason) => void;
   /** Called after the location switched to a new directory (drop caches there). */
@@ -173,6 +179,9 @@ export class KnowledgeLocation {
   private readonly pollMs: number;
   private readonly unavailablePollMs: number;
   private readonly probeTimeoutMs: number;
+  private readonly probeRetries: number;
+  private readonly probeRetryDelayMs: number;
+  private readonly waitLimitMs: number;
   private readonly onAvailable?: () => void | Promise<void>;
   private readonly onUnavailable?: (reason: KnowledgeUnavailableReason) => void;
   private readonly onSwitched?: () => void;
@@ -198,6 +207,13 @@ export class KnowledgeLocation {
   private moveRun: Promise<unknown> | null = null;
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private stopped = false;
+  /** `performance.now()` of the latest loss. A location that starts unusable (invalid path) was never lost, so nothing waits for it. */
+  private lostAt = Number.NEGATIVE_INFINITY;
+  /** Set by `initialize`, which starts the polling. */
+  private monitored = false;
+  private waitsEnded = false;
+  /** True while `onAvailable` runs inside `check`. */
+  private recovering = false;
 
   public constructor(options: KnowledgeLocationOptions) {
     this.owlRoot = options.owlRoot;
@@ -209,6 +225,9 @@ export class KnowledgeLocation {
     this.pollMs = options.pollIntervalMs ?? 30_000;
     this.unavailablePollMs = options.unavailablePollIntervalMs ?? 10_000;
     this.probeTimeoutMs = options.probeTimeoutMs ?? 5_000;
+    this.probeRetries = options.probeRetries ?? 2;
+    this.probeRetryDelayMs = options.probeRetryDelayMs ?? 2_000;
+    this.waitLimitMs = options.waitLimitMs ?? 5 * 60_000;
     this.onAvailable = options.onAvailable;
     this.onUnavailable = options.onUnavailable;
     this.onSwitched = options.onSwitched;
@@ -275,6 +294,8 @@ export class KnowledgeLocation {
 
   public async initialize(): Promise<KnowledgeStorageStatus> {
     this.stopped = false;
+    this.monitored = true;
+    this.waitsEnded = false;
     if (!this.custom && !this.everAvailable) await this.fs.mkdir(this.currentPath, { recursive: true }).catch(() => undefined);
     await this.recoverJournal();
     const status = await this.check();
@@ -294,30 +315,69 @@ export class KnowledgeLocation {
   }
 
   private async runCheck(): Promise<KnowledgeStorageStatus> {
-    const reason = await this.probe();
+    let reason = await this.probe();
+    // Why repeat only a timeout: a drive busy with our own reads and writes can answer late once, while the other reasons are real answers.
+    for (let left = this.probeRetries; left > 0 && reason === "timeout" && this.state === "available" && !this.stopped; left -= 1) {
+      await this.untilOrAfter(this.probeRetryDelayMs, () => this.stopped);
+      reason = await this.probe();
+    }
     if (this.state === "moving") return this.status();
     const was = this.state;
     this.checkedAt = this.now();
     this.reason = reason;
     this.state = reason ? "unavailable" : "available";
     if (!reason) this.everAvailable = true;
-    if (reason && was !== "unavailable") {
-      console.warn("[owl-core] knowledge storage unavailable", { path: this.currentPath, reason });
-      this.onUnavailable?.(reason);
-    }
+    if (reason && was !== "unavailable") this.noteLoss(reason);
     if (!reason && was === "unavailable") {
       console.warn("[owl-core] knowledge storage available again", { path: this.currentPath });
       this.writers += 1;
+      this.recovering = true;
+      // Why not wake the waiters after onAvailable: it joins the index scan in progress, which may be one of them.
+      this.notify();
       try {
         await this.leases.run({ lease: "write" }, async () => this.onAvailable?.());
       } catch (error) {
         console.error("[owl-core] knowledge storage recovery failed", error);
       } finally {
+        this.recovering = false;
         this.writers -= 1;
         this.notify();
       }
     }
     return this.status();
+  }
+
+  private noteLoss(reason: KnowledgeUnavailableReason): void {
+    this.lostAt = performance.now();
+    // The next poll may be a full `pollIntervalMs` away when the loss was found outside it; waiters need the shorter one.
+    if (this.pollTimer) this.schedulePoll();
+    console.warn("[owl-core] knowledge storage unavailable", { path: this.currentPath, reason });
+    this.onUnavailable?.(reason);
+  }
+
+  /**
+   * For background work: sits out a short outage. Resolves once the storage is usable again, or once it has been lost for
+   * `waitLimitMs`. It never throws: the caller's own `activeDir`/`withRead`/`withWrite` fails as before when it is still away.
+   */
+  public async waitUntilAvailable(): Promise<boolean> {
+    // Why not wait under a lease: a half-done write would stay on disk for the whole outage, and a move would be held up.
+    // Why not wait before `initialize`: nothing polls then, so nothing would notice the storage coming back.
+    if (this.state !== "unavailable" || !this.monitored || this.leases.getStore()) return this.isAvailable();
+    // Why not count from this call: long after a disk was unplugged work must fail at once, and the many calls of one run must not each wait the whole limit.
+    const left = this.lostAt + this.waitLimitMs - performance.now();
+    if (left > 0) await this.untilOrAfter(left, () => this.state !== "unavailable" || this.waitsEnded);
+    return this.isAvailable();
+  }
+
+  /** Releases every wait, and later ones return at once (shutdown): an outage may outlast the time stop() has. */
+  public endWaits(): void {
+    this.waitsEnded = true;
+    this.notify();
+  }
+
+  /** True from `endWaits` until the next `initialize`. */
+  public haveWaitsEnded(): boolean {
+    return this.waitsEnded;
   }
 
   private async probe(): Promise<KnowledgeUnavailableReason | null> {
@@ -331,12 +391,14 @@ export class KnowledgeLocation {
       timer = setTimeout(() => resolveTimeout("timeout"), this.probeTimeoutMs);
     });
     try {
-      const probe = this.probeOnce();
-      this.probeInFlight = probe;
-      void probe.then(
-        () => { if (this.probeInFlight === probe) this.probeInFlight = null; },
-        () => { if (this.probeInFlight === probe) this.probeInFlight = null; },
-      );
+      // A probe that is still hanging is waited for again: starting another one would pile up calls on a stuck drive.
+      let probe = this.probeInFlight;
+      if (!probe) {
+        const started = this.probeOnce();
+        const clear = () => { if (this.probeInFlight === started) this.probeInFlight = null; };
+        this.probeInFlight = probe = started;
+        void started.then(clear, clear);
+      }
       return await Promise.race([probe, timeout]);
     } finally {
       if (timer) clearTimeout(timer);
@@ -393,6 +455,7 @@ export class KnowledgeLocation {
     this.stopped = true;
     if (this.pollTimer) clearTimeout(this.pollTimer);
     this.pollTimer = null;
+    this.endWaits();
     await this.moveRun?.catch(() => undefined);
     await this.checking?.catch(() => undefined);
   }
@@ -409,16 +472,28 @@ export class KnowledgeLocation {
     while (!condition()) await new Promise<void>((wake) => this.waiters.push(wake));
   }
 
-  public async withWrite<T>(fn: () => Promise<T>): Promise<T> {
+  private async untilOrAfter(ms: number, condition: () => boolean): Promise<void> {
+    let expired = false;
+    const timer = setTimeout(() => { expired = true; this.notify(); }, ms);
+    await this.until(() => expired || condition());
+    clearTimeout(timer);
+  }
+
+  /** With `waitOutOutage` (background work) an outage is sat out like `waitUntilAvailable`, before `fn` starts and never during it. */
+  public async withWrite<T>(fn: () => Promise<T>, options: { readonly waitOutOutage?: boolean } = {}): Promise<T> {
     if (this.leases.getStore()) return fn();
     for (;;) {
       await this.until(() => !this.moving);
       if (this.moving) continue;
       const canPrepareDefault = !this.custom && !this.everAvailable;
       if (canPrepareDefault) break;
+      if (options.waitOutOutage) await this.waitUntilAvailable();
       this.assertAvailable();
       const status = await this.check();
-      if (status.state === "unavailable") throw this.unavailableError();
+      if (status.state === "unavailable") {
+        if (options.waitOutOutage && await this.waitUntilAvailable()) continue;
+        throw this.unavailableError();
+      }
       if (status.state === "moving" || this.moving) continue;
       break;
     }
@@ -450,8 +525,7 @@ export class KnowledgeLocation {
     this.state = "unavailable";
     this.reason = reason;
     this.checkedAt = this.now();
-    console.warn("[owl-core] knowledge storage unavailable", { path: this.currentPath, reason });
-    this.onUnavailable?.(reason);
+    this.noteLoss(reason);
   }
 
   public async withRead<T>(fn: () => Promise<T>): Promise<T> {
@@ -465,7 +539,8 @@ export class KnowledgeLocation {
     } catch (error) {
       const code = errorCode(error);
       if (code && ACCESS_ERROR_CODES.has(code)) {
-        await this.check().catch(() => undefined);
+        // Why not check during a recovery: that check ends only after onAvailable, which may be waiting for this very read.
+        if (!this.recovering) await this.check().catch(() => undefined);
         if (this.state === "unavailable") throw this.unavailableError();
       }
       throw error;

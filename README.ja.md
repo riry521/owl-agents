@@ -242,7 +242,7 @@ curl http://localhost:3787/api/v1/works
 
 ### 動かし続ける仕組み
 
-- **レート制限**：providerがレート制限（429など）を返すと、そのproviderを一時停止し、リセット時刻の後に自動で再開します。時刻が分からないときは15分、30分、60分と間隔を延ばして再開します。エラーコードも使用量上限のメッセージもない429は一時的な上限として扱い、まず同じ実行の中で数回やり直します（`OWL_PROVIDER_RATE_LIMIT_RETRY_MAX`、`OWL_PROVIDER_RATE_LIMIT_RETRY_DELAY_MS`、`.env.example`を参照）。providerが返した生のエラーは実行と一緒に記録します。
+- **レート制限**：providerがレート制限（429など）を返すと、そのproviderを一時停止し、リセット時刻の後に自動で再開します。時刻が分からないときは15分、30分、60分と間隔を延ばして再開します。エラーコードも使用量上限のメッセージもない429は一時的な上限として扱い、まず同じ実行の中で数回やり直します（`OWL_PROVIDER_RATE_LIMIT_RETRY_MAX`、`OWL_PROVIDER_RATE_LIMIT_RETRY_DELAY_MS`、`.env.example`を参照）。providerが返した生のエラーは実行と一緒に記録します。agyは、利用枠切れとログイン切れのときも一時停止します。
 - **Core自身の処理の表示**：Coreが統合検証、テスト、マージ前の再検証、Gitの順番待ち、ベースの取り込みを行っている間、Work詳細ページに処理の種類と経過時間が出ます。
 - **マージ後のビルド**：Workがマージされると、Projectのマージ後コマンド（ビルド）を実行します。`package.json`や`pnpm-lock.yaml`など依存ファイルが変わっていれば、先にインストールコマンドを実行します。どちらかが失敗するとOwnerに通知します。どちらもProjectごとの設定です。
 - **Fixer**：設計以外のタスクが検証の不合格と Reviewer の差し戻しを合わせて2回（`after_review_rejections`、既定は2）に達すると、Fixer 役が次の修正を担当し、タスクが完了するまで続けます。モデルは設定画面の`fixer`役で選びます。詳しくは[docs/operations.md](docs/operations.md#fixer-escalation)を見てください。
@@ -684,7 +684,7 @@ node apps/supervisor/dist/supervisor.js
 | `packages/shared` | `@owl/shared` | 共有の型とcontract |
 | `packages/db` | `@owl/db` | SQLiteデータベース層 |
 | `packages/core` | `@owl/core` | ワークフローエンジンと状態管理 |
-| `packages/agent-runtime` | `@owl/agent-runtime` | AIロールの実行（prompt builder、response parser、CLI provider（Claude・Codex・OpenCode）の呼び出し） |
+| `packages/agent-runtime` | `@owl/agent-runtime` | AIロールの実行（prompt builder、response parser、CLI provider（Claude・Codex・OpenCode・agy）の呼び出し） |
 | `packages/connector-slack` | `@owl/connector-slack` | Slackコネクタ |
 | `packages/connector-discord` | `@owl/connector-discord` | Discordコネクタ |
 | `packages/plugin-sdk` | `@owl/plugin-sdk` | 外部プラグイン用SDK |
@@ -696,13 +696,47 @@ node apps/supervisor/dist/supervisor.js
 ## Providerモード
 
 - **stub**: 開発/テスト用の固定レスポンス（AI呼び出しやprovider CLIは不要）
-- **real**: 実際のAI実行のために選択された`claude`または`codex`のCLIサブプロセスを起動
+- **real**: 実際のAI実行のために、選択したProviderのCLI（`claude`、`codex`、`agy`など）をサブプロセスとして起動
 
 決定論的なオフライン利用には`OWL_PROVIDER=stub`を設定します。real modeの場合は、
 選択した`OWL_PROVIDER_ADAPTER`、モデル、実行ファイルを設定してください。Owlは起動時に
 選択されたadapterのみをチェックします。provider CLIは外部依存であり、自動的には
 インストールされません。両方の実行ファイルが利用可能な場合、既存のロールごとの
 Claude/Codex設定は引き続きサポートされます。
+
+### agy（Antigravity CLI）
+
+agyは役割ごとのProviderとして選べます（**設定**で「Antigravity (agy)」を選びます）。起動時の
+既定Providerにする場合は、`OWL_PROVIDER=real`、`OWL_PROVIDER_ADAPTER=agy-cli/v1`、
+`OWL_PROVIDER_ID=agy`、`OWL_PROVIDER_MODEL`を設定します。agyに既定のモデルはありません。
+
+- **実行ファイル**: `OWL_AGY_EXECUTABLE`に絶対パスを指定します。未設定なら`PATH`の`agy`を
+  使います。
+- **モデル**: 一覧は`agy models`の出力と、設定で追加したモデルです。`agy models`はサーバーの
+  起動時に取ります。出力にないモデルは、**設定**の**プロバイダー**にある`agy`の「モデルリスト」へ
+  足すと、選んで保存できます。agyが受け付けないIDは、実行時に失敗します。
+- **Effort**: 努力の段階はモデルIDに含まれるため、選べません。
+- **ログインと認証情報**: Owlは改造していないagyをヘッドレスで起動するだけで、agyの認証情報を
+  読みません。ログインはOwnerがagyで行います。
+- **Owner自身の設定**: agy全体の設定と指示ファイル（`AGENTS.md`、`GEMINI.md`、
+  `settings.json`）は、OwlのTask実行にも適用されます。
+- **ガードの確認**: Owlはagyを起動するたびに、本来の作業の前に確認のやりとりを1回行い、
+  Owlのガードが効いていることを確かめます。確認が通らない場合、その実行は失敗になり、理由が
+  表示されます。確認の分だけ、agyの実行ごとにモデルの呼び出しが1回増えます。実行中にフックが
+  外れたことが実行後の照合で分かった場合も、失敗になります。
+- **残るすき間**: 上の確認では防げない場合が2つあります。フックが読み込まれていないと、確認の
+  コマンド（Owlの一時ディレクトリに空のファイルを作るだけ）や、同時に呼ばれたツールが、Owlが
+  止める前に動くおそれがあります。実行の途中でフックが外れた場合は、実行後に見つけられますが、
+  そのツールはすでに動いています。
+- **agyを更新したら**: 使う前に、本物のagyでの確認テストを実行してください。
+  `pnpm run test:prepare`のあと、
+  `OWL_AGY_SMOKE_MODEL=<モデルID> node --test tests/agent/agy-harness.test.mjs`を実行します。
+- **使えない機能**: OwlのMCPツール（memory、owl-api、design-mock、dispatch）と研究用
+  サブエージェントは使えません。
+- **使用量**: Coreの再起動直後に再開した1回は、使用量が多めに数えられます。
+
+利用枠切れとログイン切れによる一時停止の設定は、[docs/operations.md](docs/operations.md)の
+「Provider rate limits」を参照してください。
 
 ## サポート対象システムとデータ
 

@@ -2,7 +2,10 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { OPENCODE_API_KEY_ENV_ENV, OPENCODE_BASE_URL_ENV, harnessOfAdapter, reapProcessGroup } from "@owl/shared";
+import { AGY_EXECUTABLE_ENV, AGY_TOOL_NAMES, OPENCODE_API_KEY_ENV_ENV, OPENCODE_BASE_URL_ENV, harnessOfAdapter, reapProcessGroup } from "@owl/shared";
+import { AgyLaunch } from "./agy-execute";
+import { AgySessionDriver } from "./agy-session-driver";
+import { parseAgyResult, type AgyConversationTotals } from "./agy-result";
 import { providerConfigInvalid, providerFailed } from "./errors";
 import { executeOpencode } from "./opencode-execute";
 import { opencodeSessionId, opencodeToolNames } from "./opencode-result";
@@ -45,7 +48,7 @@ interface StreamLike {
 
 interface ChildLike {
   readonly pid?: number;
-  readonly stdin: { end(chunk?: string): void };
+  readonly stdin: { write(chunk: string): unknown; end(chunk?: string): void; on(event: "error", listener: () => void): unknown };
   readonly stdout: StreamLike;
   readonly stderr: StreamLike;
   on(event: string, listener: (...args: any[]) => void): ChildLike;
@@ -63,6 +66,10 @@ function isClaudeAdapter(adapter: string): boolean {
 
 function isCodexAdapter(adapter: string): boolean {
   return adapter === "codex" || adapter === "codex-cli/v1" || adapter.startsWith("codex/");
+}
+
+function isAgyAdapter(adapter: string): boolean {
+  return harnessOfAdapter(adapter) === "agy";
 }
 
 /** opencode never runs from an argv; failing here keeps it from being launched with a Claude or Codex one. */
@@ -136,11 +143,11 @@ function killProcessGroup(child: ChildLike, signal: "SIGTERM" | "SIGKILL"): void
 
 /**
  * Limits for one provider process. The wall-clock limit applies to every run.
- * The no-output limit applies to both streaming one-shot CLIs.
+ * The no-output limit applies to the streaming one-shot CLIs.
  */
 function processTimeouts(env: Readonly<Record<string, string>>, adapter: string): { wallMs: number; idleMs: number } {
   try {
-    return { wallMs: agentWallTimeoutMs(env, env.OWL_AGENT_ROLE), idleMs: (isCodexAdapter(adapter) || isClaudeAdapter(adapter) || harnessOfAdapter(adapter) === "opencode") ? agentIdleTimeoutMs(env, env.OWL_AGENT_ROLE) : 0 };
+    return { wallMs: agentWallTimeoutMs(env, env.OWL_AGENT_ROLE), idleMs: (isCodexAdapter(adapter) || isClaudeAdapter(adapter) || isAgyAdapter(adapter) || harnessOfAdapter(adapter) === "opencode") ? agentIdleTimeoutMs(env, env.OWL_AGENT_ROLE) : 0 };
   } catch (error) {
     if (error instanceof AgentTimeoutSettingError) throw providerConfigInvalid(`${error.setting.toLowerCase()}_invalid`);
     throw error;
@@ -228,6 +235,7 @@ export function createCliProvider(options: AgentRunnerOptions): ProviderClient {
   }
   const env = options.env;
   const adapter: AdapterId = options.adapter ?? "claude-cli/v1";
+  const agyTotals: AgyConversationTotals = new Map();
 
   const createSession = async (request: ProviderSessionRequest): Promise<ProviderSession> => {
     if (typeof request.model !== "string" || request.model.trim().length === 0) {
@@ -240,7 +248,8 @@ export function createCliProvider(options: AgentRunnerOptions): ProviderClient {
     if (typeof request.adapter === "string" && !requestIsOpencode) assertAdapterSupported(request.adapter);
     const requestIsClaude = typeof request.adapter === "string" && isClaudeAdapter(request.adapter);
     const requestIsCodex = typeof request.adapter === "string" && isCodexAdapter(request.adapter);
-    if (!requestIsClaude && !requestIsCodex && !requestIsOpencode) {
+    const requestIsAgy = typeof request.adapter === "string" && isAgyAdapter(request.adapter);
+    if (!requestIsClaude && !requestIsCodex && !requestIsOpencode && !requestIsAgy) {
       throw providerConfigInvalid("adapter_not_in_allowlist");
     }
     // This provider owns the agent environment and the resolved CLI paths.
@@ -262,7 +271,9 @@ export function createCliProvider(options: AgentRunnerOptions): ProviderClient {
     // opencode is found by the driver from OWL_OPENCODE_EXECUTABLE or PATH, so it needs no absolute path here.
     const selectedExecutable = requestIsOpencode ? "" : requestIsClaude
       ? sessionEnv.OWL_CLAUDE_EXECUTABLE ?? (isClaudeAdapter(adapter) ? executablePath : undefined)
-      : sessionEnv.OWL_CODEX_EXECUTABLE ?? (isCodexAdapter(adapter) ? executablePath : undefined);
+      : requestIsAgy
+        ? sessionEnv[AGY_EXECUTABLE_ENV] ?? (isAgyAdapter(adapter) ? executablePath : undefined)
+        : sessionEnv.OWL_CODEX_EXECUTABLE ?? (isCodexAdapter(adapter) ? executablePath : undefined);
     if (!requestIsOpencode && (selectedExecutable === undefined || !isAbsoluteExecutable(selectedExecutable) || selectedExecutable.length === 0)) {
       throw providerConfigInvalid("argv_executable_not_absolute");
     }
@@ -276,7 +287,9 @@ export function createCliProvider(options: AgentRunnerOptions): ProviderClient {
         ? await OpencodeSessionDriver.create(sessionRequest, { reapGraceMs: options.reapGraceMs })
         : requestIsClaude
           ? await AdvisorSessionDriver.create(sessionRequest, selectedExecutable as string, { reapGraceMs: options.reapGraceMs })
-          : await CodexSessionDriver.create(sessionRequest, selectedExecutable as string, { reapGraceMs: options.reapGraceMs });
+          : requestIsAgy
+            ? await AgySessionDriver.create(sessionRequest, selectedExecutable as string, { reapGraceMs: options.reapGraceMs, totals: agyTotals, maxCaptureBytes: MAX_CAPTURE_BYTES })
+            : await CodexSessionDriver.create(sessionRequest, selectedExecutable as string, { reapGraceMs: options.reapGraceMs });
     } catch (error) {
       lease?.release();
       throw error;
@@ -315,10 +328,13 @@ export function createCliProvider(options: AgentRunnerOptions): ProviderClient {
         ...request.env,
         OWL_CLAUDE_EXECUTABLE: env.OWL_CLAUDE_EXECUTABLE ?? (isClaudeAdapter(requestAdapter) ? executablePath : ""),
         OWL_CODEX_EXECUTABLE: env.OWL_CODEX_EXECUTABLE ?? (isCodexAdapter(requestAdapter) ? executablePath : ""),
+        // Why not requestAdapter: executablePath belongs to the default Provider, whose CLI must not get agy's arguments.
+        [AGY_EXECUTABLE_ENV]: env[AGY_EXECUTABLE_ENV] ?? (isAgyAdapter(adapter) ? executablePath : ""),
       };
       let outputSchemaDirectory: string | undefined;
       let guardLease: GuardTokenLease | undefined;
       let argv: string[] = [];
+      let agy: AgyLaunch | undefined;
       try {
         let outputSchemaPath: string | undefined;
         if (request.structured_output_schema && isCodexAdapter(requestAdapter)) {
@@ -329,13 +345,15 @@ export function createCliProvider(options: AgentRunnerOptions): ProviderClient {
         const workspaceCwd = resolve(requestCwd);
         // The guard token is issued before argv so the owl-memory MCP config can name its token file.
         guardLease = issueGuardToken(options.guardToken, request.role, request.env.OWL_AGENT_RUN_ID || request.invocation_id);
-        argv = buildArgv({
+        const launchRequest = {
           ...request,
           adapter: requestAdapter,
           model: requestModel,
           cwd: workspaceCwd,
           env: guardLease ? { ...executionEnv, [GUARD_TOKEN_FILE_ENV]: guardLease.file } : executionEnv,
-        }, outputSchemaPath);
+        };
+        if (isAgyAdapter(requestAdapter)) agy = new AgyLaunch(launchRequest, launchRequest.env);
+        argv = agy ? agy.argv : buildArgv(launchRequest, outputSchemaPath);
         if (!isAbsoluteExecutable(argv[0]) || argv[0].length === 0) {
           throw providerConfigInvalid("argv_executable_not_absolute");
         }
@@ -343,11 +361,11 @@ export function createCliProvider(options: AgentRunnerOptions): ProviderClient {
         const agentEnv = isCodexAdapter(requestAdapter)
           ? { ...executionEnv, ...agentUserInstructionEnv("codex", executionEnv) }
           : executionEnv;
-        const processEnv = guardLease ? { ...agentEnv, [GUARD_TOKEN_FILE_ENV]: guardLease.file } : agentEnv;
+        const processEnv = agy ? agy.env : guardLease ? { ...agentEnv, [GUARD_TOKEN_FILE_ENV]: guardLease.file } : agentEnv;
         let child: ChildLike;
         try {
           child = spawn(argv[0], argv.slice(1), {
-            cwd: workspaceCwd,
+            cwd: agy ? agy.cwd : workspaceCwd,
             env: processEnv,
             shell: false,
             stdio: ["pipe", "pipe", "pipe"],
@@ -422,15 +440,17 @@ export function createCliProvider(options: AgentRunnerOptions): ProviderClient {
             armIdleTimer();
             try { request.on_output?.(); } catch { /* telemetry must not break I/O */ }
           };
+          const notifyStdoutLine = (line: string): void => {
+            if (agy && !agy.onStdoutLine(line)) return;
+            try { request.on_stdout_line?.(line); } catch { /* telemetry must not break provider I/O */ }
+          };
           const notifyStdoutLines = (text: string, final = false): void => {
-            if (!request.on_stdout_line) return;
+            if (!request.on_stdout_line && !agy) return;
             const lines = `${stdoutLinePending}${text}`.split(/\r?\n/u);
             stdoutLinePending = lines.pop() ?? "";
-            for (const line of lines) {
-              try { request.on_stdout_line(line); } catch { /* telemetry must not break provider I/O */ }
-            }
+            for (const line of lines) notifyStdoutLine(line);
             if (final && stdoutLinePending.trim()) {
-              try { request.on_stdout_line(stdoutLinePending); } catch { /* telemetry must not break provider I/O */ }
+              notifyStdoutLine(stdoutLinePending);
               stdoutLinePending = "";
             }
           };
@@ -482,12 +502,16 @@ export function createCliProvider(options: AgentRunnerOptions): ProviderClient {
         try {
           // Send prompts on stdin so large Tasks do not hit the OS argument
           // size limit (Codex uses the explicit `-` marker above).
-          child.stdin.end(request.prompt);
+          // Why not SIGTERM for agy: one that failed the guard check gets no grace period to run tools.
+          if (agy) agy.start(child.stdin, () => killProcessGroup(child, "SIGKILL"));
+          else child.stdin.end(request.prompt);
         } catch (cause) {
           void reapProcessGroup(child.pid, { graceMs: options.reapGraceMs });
           throw providerFailed("stdin_close_failed", cause);
         }
         const result = await resultPromise;
+        // A guard that did not hold outranks a cancel, a timeout or an oversized output.
+        agy?.assertGuardHeld();
         if (result.outputTooLarge) {
           throw providerFailed("provider_output_too_large", { stdout: result.stdout, stderr: result.stderr });
         }
@@ -512,19 +536,21 @@ export function createCliProvider(options: AgentRunnerOptions): ProviderClient {
         // role runtime rejects non-zero exits before parsing any report, so a
         // provider cannot appear successful merely because stdout happened to
         // contain a parseable JSON object.
+        const stdout = agy ? agy.finalStdout(result, agyTotals) : result.stdout;
         return {
           adapter: requestAdapter,
-          stdout: result.stdout,
+          stdout,
           stderr: result.stderr,
           exit_code: result.code,
           signal: result.signal,
           pid: child.pid,
-          provider_session_id: providerSessionId(requestAdapter, result.stdout),
+          provider_session_id: providerSessionId(requestAdapter, stdout),
           format: "provider-json" as const,
         };
       } finally {
         guardLease?.release();
         releaseTempConfigFiles(argv);
+        agy?.dispose();
         if (outputSchemaDirectory) {
           try {
             rmSync(outputSchemaDirectory, { recursive: true, force: true });
@@ -540,6 +566,10 @@ export function createCliProvider(options: AgentRunnerOptions): ProviderClient {
 
 function providerSessionId(adapter: string, stdout: string): string | undefined {
   if (harnessOfAdapter(adapter) === "opencode") return opencodeSessionId(stdout);
+  if (isAgyAdapter(adapter)) {
+    const id = parseAgyResult(stdout)?.conversation_id;
+    return typeof id === "string" ? id : undefined;
+  }
   for (const line of stdout.split(/\r?\n/u)) {
     try {
       const event: unknown = JSON.parse(line);
@@ -568,6 +598,7 @@ export function toolNamesInLine(adapter: string, line: string): string[] {
   const event = parseRecord(line);
   if (!event) return [];
   if (harnessOfAdapter(adapter) === "opencode") return opencodeToolNames(event);
+  if (isAgyAdapter(adapter)) return agyToolNames(event);
   if (adapter === "codex" || adapter.startsWith("codex")) {
     const item = event.item as Record<string, unknown> | undefined;
     if (event.type !== "item.started" && event.type !== "item.completed" || !item || typeof item !== "object") return [];
@@ -581,4 +612,12 @@ export function toolNamesInLine(adapter: string, line: string): string[] {
     const block = part as Record<string, unknown> | null;
     return block && block.type === "tool_use" && typeof block.name === "string" ? [block.name] : [];
   });
+}
+
+/** A finished call, under the name Owl's guard knows it by. */
+function agyToolNames(event: Record<string, unknown>): string[] {
+  const step = event.step_update as Record<string, unknown> | undefined;
+  if (event.event !== "step_update" || !step || typeof step.tool_name !== "string") return [];
+  if (step.state !== "DONE" && step.state !== "ERROR") return [];
+  return [Object.hasOwn(AGY_TOOL_NAMES, step.tool_name) ? AGY_TOOL_NAMES[step.tool_name].name : step.tool_name];
 }

@@ -324,9 +324,9 @@ export class MemoryIndex {
   }
 
   private async scanOnce(): Promise<MemoryScanResult> {
-    if (!this.options.storage.isAvailable()) return this.emptyResult("diff");
+    if (!(await this.options.storage.waitUntilAvailable?.() ?? this.options.storage.isAvailable())) return this.emptyResult("diff");
     try {
-      const result = await this.scanInto(this.db(), "diff");
+      const result = await this.scanThroughOutage(this.db(), "diff");
       this.lastScanFailed = false;
       this.lastError = null;
       return result;
@@ -340,6 +340,17 @@ export class MemoryIndex {
       this.lastError = (error as Error).message;
       this.options.logger?.warn("memory index scan failed", error);
       return { ...this.emptyResult("diff"), errors: [{ path: "", message: (error as Error).message }] };
+    }
+  }
+
+  /** `scanInto`, run again from the start when the storage was lost and came back: a scan cut short leaves nothing the next one cannot redo. */
+  private async scanThroughOutage(db: Database.Database, mode: "diff" | "full"): Promise<MemoryScanResult> {
+    for (;;) {
+      try {
+        return await this.scanInto(db, mode);
+      } catch (error) {
+        if ((error as { code?: unknown }).code !== "knowledge_storage_unavailable" || !(await this.options.storage.waitUntilAvailable?.())) throw error;
+      }
     }
   }
 
@@ -447,7 +458,7 @@ export class MemoryIndex {
       let result: MemoryScanResult;
       try {
         createSchema(fresh);
-        result = await this.scanInto(fresh, "full");
+        result = await this.scanThroughOutage(fresh, "full");
         const opens = this.database?.prepare("SELECT path, last_opened FROM page_opens").all() as { path: string; last_opened: string }[] | undefined;
         const keep = fresh.prepare("INSERT OR REPLACE INTO page_opens(path, last_opened) VALUES (?, ?)");
         for (const row of opens ?? []) keep.run(row.path, row.last_opened);

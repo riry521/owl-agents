@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 
@@ -38,13 +38,13 @@ function workerGate() {
   return { promise, release: () => release() };
 }
 
-async function openCore(t, agentRunnerFor) {
+async function openCore(t, agentRunnerFor, dispatcher = {}) {
   const gate = workerGate();
   t.after(gate.release);
   return createTestCore(t, {
     agentRunner: withNecessity(agentRunnerFor({ gate })),
     max_parallel: 4,
-    dispatcher: { tick_interval_ms: 25, manager_retry_delay_ms: 1 },
+    dispatcher: { tick_interval_ms: 25, manager_retry_delay_ms: 1, ...dispatcher },
   }, { prefix: "owl-replan-apply-" });
 }
 
@@ -427,6 +427,66 @@ test("the replan input carries the stored required_sections / required_tests in 
   for (const view of context.current_plan.filter((entry) => entry.id !== t2)) {
     assert.equal("required_sections" in view, false, "a Task without a stored spec omits the fields");
     assert.equal("required_tests" in view, false);
+  }
+});
+
+test("the replan prompt of a Work with many long Tasks stays within manager_prompt_max_chars and keeps every Task and the failed criteria", async (t) => {
+  const limit = 100_000;
+  const prompts = [];
+  const { db, core } = await openCore(t, ({ gate }) =>
+    gatedRunner((prompt) => (isReplan(prompt) ? { tasks: [] } : "not json"), prompts, gate),
+    { manager_prompt_max_chars: limit },
+  );
+  const { workId, t2 } = await seedRepro2(core, db);
+  const done = Array.from({ length: 150 }, () => createUlid());
+  const long = "long text. ".repeat(100);
+  const criteria = [{ id: "AC1", text: long, check: long, serves: long, if_omitted: long, check_weight: "light", weight_reason: "" }];
+  await db.createWriteLane().transact((tx) => {
+    done.forEach((id, i) => insertTask(tx, workId, { id, status: "completed", managerTaskId: `D${i}`, title: `d${i} ${"x".repeat(490)}` }));
+    tx.run("UPDATE tasks SET acceptance_criteria_json = ?, context = ? WHERE id = ?", JSON.stringify(criteria), long.repeat(20), t2);
+    return null;
+  });
+  await startWithoutDriving(core, db, workId);
+
+  await core.triggerManagerReplan(workId, [t2], { kind: "queued_failed_tasks" });
+
+  const prompt = prompts.find(isReplan);
+  assert.ok(prompt.length <= limit, `prompt is ${prompt.length} characters`);
+  const input = managerInput(prompt);
+  const plan = new Map(input.context.current_plan.map((view) => [view.id, view.status]));
+  for (const id of done) assert.equal(plan.get(id), "completed", `task ${id} is in current_plan`);
+  assert.equal(input.tasks.find((view) => view.id === t2).acceptance_criteria[0].text, long);
+});
+
+test("the replan prompt of a Work with many failed long Tasks stays within manager_prompt_max_chars and gives every failed Task's criteria whole", async (t) => {
+  const limit = 140_000;
+  const prompts = [];
+  const { db, core } = await openCore(t, ({ gate }) =>
+    gatedRunner((prompt) => (isReplan(prompt) ? { tasks: [] } : "not json"), prompts, gate),
+    { manager_prompt_max_chars: limit },
+  );
+  const { workId, t2 } = await seedRepro2(core, db);
+  const failed = [t2, ...Array.from({ length: 39 }, () => createUlid())];
+  const long = (label) => `${label} ${"長い説明。".repeat(200)}`;
+  const criteria = ["AC1", "AC2", "AC3", "AC4"].map((id) => ({ id, text: long(id), check: long("check"), serves: long("serves"), if_omitted: long("omitted"), check_weight: "light", weight_reason: "" }));
+  await db.createWriteLane().transact((tx) => {
+    failed.slice(1).forEach((id, i) => insertTask(tx, workId, { id, status: "failed", managerTaskId: `F${i}`, title: `f${i} ${"長い件名".repeat(100)}` }));
+    for (const id of failed) tx.run("UPDATE tasks SET acceptance_criteria_json = ?, context = ? WHERE id = ?", JSON.stringify(criteria), long("context").repeat(5), id);
+    return null;
+  });
+  await startWithoutDriving(core, db, workId);
+
+  await core.triggerManagerReplan(workId, failed, { kind: "queued_failed_tasks" });
+
+  const prompt = prompts.find(isReplan);
+  assert.ok(prompt.length <= limit, `prompt is ${prompt.length} characters`);
+  const input = managerInput(prompt);
+  assert.deepEqual(input.context.failed_task_ids.toSorted(), failed.toSorted());
+  // A replan writes the criteria back, so they are never cut: criteria this long are whole only in the input file the prompt names.
+  assert.equal(input.tasks.length, 0);
+  const view = JSON.parse(await readFile(input.context.input_file, "utf8"));
+  for (const id of failed) {
+    assert.deepEqual(view.tasks.find((task) => task.id === id).acceptance_criteria.map((criterion) => criterion.text), criteria.map((criterion) => criterion.text), `task ${id}`);
   }
 });
 

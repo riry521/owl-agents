@@ -21,6 +21,8 @@ export interface TestSetupSettings {
   readonly max_reinvestigations: number;
   readonly probe_timeout_seconds: number;
   readonly max_confirm_files: number;
+  /** Test files Core runs at a time for every Project whose test_run.concurrency is null; null = test_run's own default. */
+  readonly default_concurrency: number | null;
   /** Executable name -> command used when no saved setup resolves it ("{python}" in an argv becomes default_executables.python). */
   readonly default_executables: Readonly<Record<string, string>>;
   readonly run_env: Readonly<Record<string, string>>;
@@ -126,6 +128,7 @@ export const DEFAULT_TEST_SETUP_SETTINGS: TestSetupSettings = {
   max_reinvestigations: 2,
   probe_timeout_seconds: 120,
   max_confirm_files: 5,
+  default_concurrency: null,
   default_executables: { python: "python3" },
   run_env: { UV_PYTHON_DOWNLOADS: "never" },
   input_files: [
@@ -274,6 +277,7 @@ const TOP_VALIDATORS: Readonly<Record<string, (value: unknown) => boolean>> = {
   max_reinvestigations: int(0, 5),
   probe_timeout_seconds: int(1, 3600),
   max_confirm_files: int(1, 1000),
+  default_concurrency: (value) => value === null || int(1, 1000)(value),
   default_executables: stringMap,
   run_env: stringMap,
   input_files: strings,

@@ -1,7 +1,7 @@
 /** Agent CLIs Owl runs models through. */
-export type ModelHarness = "claude" | "codex" | "opencode";
+export type ModelHarness = "claude" | "codex" | "opencode" | "agy";
 
-/** Harnesses that have a default model; opencode has none and always needs an explicit one. */
+/** Harnesses that have a default model; opencode and agy have none and always need an explicit one. */
 export type DefaultModelHarness = "claude" | "codex";
 
 export const CLAUDE_SONNET_5_5_MODEL = "claude-sonnet-5-5";
@@ -42,6 +42,7 @@ export function builtinProviderHarness(providerId: string): ModelHarness | null 
   if (normalized === "anthropic" || normalized === "claude") return "claude";
   if (normalized === "openai" || normalized === "codex" || normalized === "openai/codex") return "codex";
   if (normalized === "opencode") return "opencode";
+  if (normalized === "agy") return "agy";
   return null;
 }
 
@@ -52,6 +53,7 @@ export function harnessOfAdapter(adapter: string | undefined): ModelHarness | nu
   if (normalized === "claude" || normalized.startsWith("claude-cli/") || normalized.startsWith("claude/")) return "claude";
   if (normalized === "codex" || normalized.startsWith("codex-cli/") || normalized.startsWith("codex/")) return "codex";
   if (normalized === "opencode" || normalized.startsWith("opencode-serve/") || normalized.startsWith("opencode/")) return "opencode";
+  if (normalized === "agy" || normalized.startsWith("agy-cli/") || normalized.startsWith("agy/")) return "agy";
   return null;
 }
 

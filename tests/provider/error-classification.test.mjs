@@ -4,9 +4,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { classifyProviderFailure, providerFailureCause } from "../../packages/agent-runtime/dist/index.js";
+import { agyFailureDetail, agyFinalLine } from "../../packages/agent-runtime/dist/agy-result.js";
 import { providerFailed } from "../../packages/agent-runtime/dist/errors.js";
 import { harnessFailureDetail, unwrapClaudeCliResult } from "../../packages/agent-runtime/dist/protocol.js";
 import { createCliProvider } from "../../packages/agent-runtime/dist/provider.js";
+import { agyConfiguredFailure, agyFailurePatterns } from "../../packages/shared/dist/index.js";
 
 function exited(fields) {
   return { exit_code: 1, signal: null, kind: "exit", ...fields };
@@ -215,4 +217,38 @@ test("Claude's 'Prompt is too long' result is an input-size failure, not a confi
 test("E2BIG stays argument_list_too_long, apart from the context overflow key", () => {
   const failure = classifyProviderFailure("claude-cli/v1", exited({ stderr: "spawn E2BIG: argument list too long", stdout: "" }));
   assert.equal(failure.error_key, "provider_failed:argument_list_too_long");
+});
+
+test("agy failure text is judged by the default patterns, the usage limit first", () => {
+  const patterns = agyFailurePatterns({});
+  assert.equal(agyConfiguredFailure("RESOURCE_EXHAUSTED", patterns), "usage_limit");
+  assert.equal(agyConfiguredFailure("Please Sign In again", patterns), "login_required");
+  assert.equal(agyConfiguredFailure("login failed: quota", patterns), "usage_limit");
+  assert.equal(agyConfiguredFailure("socket hang up", patterns), null);
+});
+
+test("agy failure patterns can be replaced or emptied by settings, and a bad value names its key", () => {
+  const patterns = agyFailurePatterns({ OWL_AGY_QUOTA_PATTERNS: '["out of credits"]', OWL_AGY_LOGIN_PATTERNS: "[]" });
+  assert.equal(agyConfiguredFailure("Out of credits", patterns), "usage_limit");
+  assert.equal(agyConfiguredFailure("quota, please login", patterns), null);
+  for (const key of ["OWL_AGY_QUOTA_PATTERNS", "OWL_AGY_LOGIN_PATTERNS"]) {
+    for (const value of ["quota", "[1]"]) assert.throws(() => agyFailurePatterns({ [key]: value }), new RegExp(key, "u"));
+  }
+});
+
+test("only a failed agy run is judged, from its error, stderr and unreadable stdout lines, never its response", () => {
+  const judged = (result, { lines = [], ...outcome } = {}) => {
+    const stdout = [JSON.stringify({ event: "result", result }), ...lines].join("\n");
+    const run = { outcome: { stderr: "", code: 0, signal: null, ...outcome }, patterns: agyFailurePatterns({}) };
+    return agyFailureDetail(agyFinalLine(stdout.split("\n"), new Map(), run))?.configured_failure ?? null;
+  };
+  assert.equal(judged({ status: "ERROR", error: "quota" }), "usage_limit");
+  assert.equal(judged({ status: "ERROR", error: { code: "RESOURCE_EXHAUSTED" } }), "usage_limit");
+  assert.equal(judged({ status: "ERROR" }, { stderr: "please log in" }), "login_required");
+  assert.equal(judged({ status: "ERROR" }, { lines: ["429 Too Many Requests"] }), "usage_limit");
+  assert.equal(judged({ status: "SUCCESS" }, { code: 1, stderr: "quota" }), "usage_limit");
+  assert.equal(judged({ status: "SUCCESS", response: "OK" }, { stderr: "quota", lines: ["quota"] }), null);
+  assert.equal(judged({ status: "ERROR", response: "the quota and login code" }), null);
+  // Only the end of stderr is read, as for the built-in patterns.
+  assert.equal(judged({ status: "ERROR" }, { stderr: `quota${" ".repeat(5_000)}` }), null);
 });

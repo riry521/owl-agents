@@ -301,6 +301,7 @@ export class MemoryService {
     const cutoff = new Date(this.now().getTime() - days * DAY_MS).toISOString().slice(0, 10);
     const out: { path: string; title: string; updated: string | null; last_opened: string | null }[] = [];
     for (const r of this.index.dormantCandidates(cutoff)) {
+      await this.storage.waitUntilAvailable?.();
       // A page deleted since the last scan is no candidate; it must not end the list for the rest.
       const text = await this.storage.withRead(async () => readFileSync(join(this.storage.activeDir(), r.path), "utf8")).catch((error: unknown) => {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;

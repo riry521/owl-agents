@@ -2,7 +2,7 @@ import { codexErrorInfoOf, isUsageLimitCode } from "./codex-error-info";
 import { builtinProviderHarness, harnessOfAdapter, type RateLimitInfo } from "@owl/shared";
 import { isRecord } from "@owl/shared/small-helpers";
 
-export type RateLimitHarness = "claude" | "codex" | "opencode";
+export type RateLimitHarness = "claude" | "codex" | "opencode" | "agy";
 
 export type RateLimitResetInput =
   | { readonly kind: "event"; readonly event: unknown }
@@ -253,12 +253,15 @@ export const RATE_LIMIT_EVENT_PARSERS: Readonly<Record<RateLimitHarness, readonl
   codex: [(event, now) => codexEventReset(event, now)],
   // The opencode driver reports resets itself through rate_limit_evidence.
   opencode: [],
+  // No reset event or message of agy's own has been observed; only the generic text parsers apply.
+  agy: [],
 };
 
 export const RATE_LIMIT_TEXT_PARSERS: Readonly<Record<RateLimitHarness | "generic", readonly TextResetParser[]>> = {
   claude: claudeTextParsers,
   codex: codexTextParsers,
   opencode: genericTextParsers,
+  agy: [],
   generic: genericTextParsers,
 };
 

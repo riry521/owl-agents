@@ -17,7 +17,7 @@ const migrations = join(dirname(fileURLToPath(import.meta.url)), "../../../db/mi
 
 // Wired like Core (used by the disconnect/direct-edit tests): KnowledgeLocation -> MemoryService, KnowledgeBase writes notify the index,
 // LearningPipeline's onNotesChanged is `() => memory.notifyChanged()`.
-function setup() {
+function setup(locationOptions = {}) {
   const root = mkdtempSync(join(tmpdir(), "owl-memory-integration-"));
   const vault = join(root, "vault");
   const away = join(root, "vault-away");
@@ -28,7 +28,9 @@ function setup() {
   let raw = vault;
   const persistence = { read: () => raw, write: (v) => { raw = v; } };
   let memory;
+  const hooks = { beforeRead: null };
   const location = new KnowledgeLocation({
+    ...locationOptions,
     owlRoot: root,
     dataDir,
     persistence,
@@ -41,7 +43,8 @@ function setup() {
     storage: {
       isAvailable: () => location.isAvailable(),
       activeDir: () => location.activeDir(),
-      withRead: (op) => location.withRead(op),
+      withRead: async (op) => { await hooks.beforeRead?.(); return location.withRead(op); },
+      waitUntilAvailable: () => location.waitUntilAvailable(),
       status: () => {
         const s = location.status();
         return { available: s.state !== "unavailable", dir: s.path, since: s.state === "unavailable" ? s.checked_at : null };
@@ -74,11 +77,11 @@ function setup() {
     await memory.stop().catch(() => undefined);
     rmSync(root, { recursive: true, force: true });
   };
-  return { vault, away, location, memory, kb, note, titles, waitTitles, stop };
+  return { vault, away, location, memory, hooks, kb, note, titles, waitTitles, stop };
 }
 
-async function started() {
-  const t = setup();
+async function started(locationOptions) {
+  const t = setup(locationOptions);
   try {
     await t.location.initialize();
     await t.memory.start();
@@ -144,6 +147,26 @@ test("direct vault add, modify and delete are reflected within 5s", async () => 
     await t.waitTitles("platypus-second-body", (r) => r.length === 0);
   } finally { await t.stop(); }
 });
+
+for (const when of ["before the scan", "between its check and its read"]) {
+  test(`an index scan that meets a short storage outage ${when} waits for the storage and reads the vault`, async () => {
+    const t = await started({ waitLimitMs: 5_000, unavailablePollIntervalMs: 20 });
+    try {
+      await t.memory.whenScanned();
+      t.note("research/new.md", "New note", "manatee-new-body");
+      const drop = async () => {
+        t.hooks.beforeRead = null;
+        renameSync(t.vault, t.away);
+        await t.location.check();
+        setTimeout(() => renameSync(t.away, t.vault), 100);
+      };
+      if (when === "before the scan") await drop();
+      else t.hooks.beforeRead = drop;
+      await t.memory.reindex({ mode: "diff" });
+      assert.deepEqual(await t.titles("manatee-new-body"), ["New note"]);
+    } finally { await t.stop(); }
+  });
+}
 
 test("disconnected vault: last index answers, reconnect re-indexes the diff", async () => {
   const t = await started();

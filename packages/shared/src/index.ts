@@ -62,6 +62,8 @@ export { GUARD_TOKEN_FILE_ENV, type GuardTokenAgent, type GuardTokenIssuer, type
 export { buildCodexCustomProviderArgs, CODEX_PROVIDER_API_KEY_ENV, CODEX_PROVIDER_BASE_URL_ENV } from "./codex-provider.js";
 export { compareClaudeEntries, compareSemver, parseSemver, type ClaudePluginEntry, type Semver } from "./semver.js";
 export { agentUserInstructionEnv, buildAgentPermissionArgs, buildPreToolUseHookArgs, permissionHookCommand, PRE_TOOL_USE_HOOK_TIMEOUT_MS, RESEARCH_CAPTURE_ROLES, type AgentPermissionAdapter, type AgentPermissionRole, type AgentGuardConfiguration } from "./permission-args.js";
+export { AGY_GUARD_ROOT_PREFIX, AGY_PROBE_DIR_ENV, AGY_PROBE_ENV_NAMES, agyHooksJson, agyHooksPath, agyProbePaths, appendAgyHookRecord, createAgyGuardRoot, readAgyHookRecords, removeAgyGuardRoot, type AgyGuardRoot, type AgyHookRecord } from "./agy-guard.js";
+export { AGY_ADAPTER, AGY_EXECUTABLE_ENV, AGY_LOGIN_PATTERNS_ENV, AGY_QUOTA_PATTERNS_ENV, AGY_TOOL_NAMES, DEFAULT_AGY_LOGIN_PATTERNS, DEFAULT_AGY_QUOTA_PATTERNS, agyConfiguredFailure, agyFailurePatterns, agyStdinMessage, buildAgyArgv, normalizeAgyToolCall, parseAgyModels, type AgyArgvOptions, type AgyConfiguredFailure, type AgyFailurePatterns, type AgyToolCall } from "./agy-harness.js";
 export { DESIGN_MOCK_MCP_ENABLE_ENV, DESIGN_MOCK_MCP_SERVER_NAME, DESIGN_MOCK_MCP_TOOL_TIMEOUT_MS, DESIGN_MOCK_MCP_ENV_NAMES, buildDesignMockMcpArgs } from "./design-mock-mcp-args.js";
 export { DISPATCH_MCP_ENABLE_ENV, DISPATCH_MCP_SERVER_NAME, DISPATCH_MCP_TOOL_TIMEOUT_MS, DISPATCH_MCP_ENV_NAMES, buildDispatchMcpArgs } from "./dispatch-mcp-args.js";
 export {
@@ -613,7 +615,7 @@ export * from "./full-test-criteria.js";
 export * from "./test-policy.js";
 export * from "./advisor-api-policy.js";
 export { MEMORY_MCP_SERVER_NAME, owlMcpServers, claudeMcpArgs, codexMcpArgs, opencodeMcpConfig, type McpServerSpec } from "./owl-mcp-servers.js";
-export { processTempDir, releaseTempConfigFiles } from "./temp-config-files.js";
+export { holdTempConfigFile, processTempDir, releaseTempConfigFiles } from "./temp-config-files.js";
 export { OWL_API_MCP_SERVER_NAME, OWL_API_MCP_TOOL_TIMEOUT_MS, OWL_API_MCP_ENV_NAMES, buildOwlApiMcpArgs } from "./owl-api-mcp-args.js";
 export { DEFAULT_REPORT_RESUBMIT_LIMIT, OUTPUT_FORMAT_INVALID_ERROR_KEY, OUTPUT_RESUBMIT_LIMIT_SETTINGS_KEY, REVIEW_RERUN_OPTION_KEY, TEST_SETUP_APPROVE_OPTION_KEY, TEST_SETUP_RETRY_OPTION_KEY, REPORT_FORMAT_INVALID_ERROR_KEY, isReportFormatInvalidErrorKey, REPORT_RESUBMIT_LIMIT_CONTEXT_KEY, REPORT_RESUBMIT_OPTION_KEY, REPORT_RESUBMIT_SESSION_CONTEXT_KEY } from "./report-resubmit.js";
 export * from "./role-schema.js";

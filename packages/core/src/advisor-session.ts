@@ -226,14 +226,15 @@ export class AdvisorSessionManager {
   }
 
   /**
-   * Transition a starting session to running once the provider process has
-   * actually spawned. `providerSessionId` (Claude session_id / Codex
-   * thread_id) is optional so existing callers that only know the pid keep
-   * compiling; the persistent-session runtime always supplies it.
+   * Transition a starting session to running once its provider session exists.
+   * `pid` is 0 for a harness without a resident process (one launch per turn).
+   * `providerSessionId` (Claude session_id / Codex thread_id) is optional so
+   * existing callers that only know the pid keep compiling; the
+   * persistent-session runtime always supplies it.
    */
   public async activateSession(sessionId: string, pid: number, providerSessionId?: string): Promise<void> {
-    if (!Number.isInteger(pid) || pid <= 0) {
-      throw new RangeError("Advisor session pid must be a positive integer.");
+    if (!Number.isInteger(pid) || pid < 0) {
+      throw new RangeError("Advisor session pid must be a non-negative integer.");
     }
 
     const now = utcNow();
@@ -248,7 +249,7 @@ export class AdvisorSessionManager {
                 provider_session_id = COALESCE(NULLIF(?, ''), provider_session_id),
                 updated_at = ?
           WHERE id = ? AND status = 'starting'`,
-        pid,
+        pid || null,
         now,
         now,
         now,

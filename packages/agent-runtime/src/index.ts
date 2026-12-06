@@ -12,10 +12,12 @@ export {
   validateReportSemantics,
   correctReportSemantics,
   harnessFailureDetail,
+  unwrapCliResult,
   REPORT_CORRECTION_RULES,
 } from "./protocol";
 export { executorProviderError } from "./executor-provider-error";
 export { toolNamesInLine } from "./provider";
+export { AgyGuardGate, agyProbePrompt, agyStreamSignal, auditAgyHookRecords, evaluateAgyProbe, type AgyGateVerdict, type AgyGuardGateOptions,type AgyProbeEvidence, type AgyProbeVerdict, type AgyStreamSignal } from "./agy-guard-gate";
 export { AgentRuntimeError } from "./errors";
 export {
   claudeRateLimitEvidence,

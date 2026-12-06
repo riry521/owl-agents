@@ -1,13 +1,17 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { accessSync, constants, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
+import { promisify } from "node:util";
 
 import {
+  AGY_EXECUTABLE_ENV,
   CODEX_BUILTIN_MODELS,
+  parseAgyModels,
   parseCodexModelsCache,
   type CodexCatalogModel,
+  type ModelHarness,
 } from "@owl/shared";
 
 import { opencodeCliStatus, withPrivateOpencodeServe } from "./opencode-status.js";
@@ -106,6 +110,8 @@ export async function mergeOfficialModels(
   }
   const opencode = opencodeKnownModels();
   if (opencode) result.opencode = [...new Set([...opencode, ...(result.opencode ?? [])])];
+  const agy = agyKnownModels(result.agy);
+  if (agy) result.agy = [...agy];
   await Promise.all((Object.keys(SOURCES) as BuiltinProvider[]).map(async (provider) => {
     try {
       const official = await getOfficialModels(provider);
@@ -126,12 +132,13 @@ export interface CodexRefreshOptions {
   readonly timeoutMs?: number;
 }
 
-function findCodexExecutable(env: NodeJS.ProcessEnv): string | undefined {
-  const configured = env.OWL_CODEX_EXECUTABLE?.trim();
+/** The absolute path set in `envName`, else the first `binaryName` on PATH. */
+function findExecutable(env: NodeJS.ProcessEnv, envName: string, binaryName: string): string | undefined {
+  const configured = env[envName]?.trim();
   if (configured) return isAbsolute(configured) ? configured : undefined;
   for (const directory of (env.PATH ?? "").split(delimiter)) {
     if (!directory) continue;
-    const candidate = join(directory, "codex");
+    const candidate = join(directory, binaryName);
     try {
       accessSync(candidate, constants.X_OK);
       return candidate;
@@ -206,7 +213,7 @@ export function refreshCodexModelCatalog(options: CodexRefreshOptions = {}): Pro
   const env = options.env ?? process.env;
   codexRefresh = (async () => {
     try {
-      const executable = options.executable ?? findCodexExecutable(env);
+      const executable = options.executable ?? findExecutable(env, "OWL_CODEX_EXECUTABLE", "codex");
       if (!executable) throw new Error("codex executable not found");
       refreshedCodexCatalog = await runCodexModelList(executable, env, options.timeoutMs ?? CODEX_REFRESH_TIMEOUT_MS);
       return true;
@@ -280,4 +287,47 @@ export function refreshOpencodeModelCatalog(options: { executable?: string; env?
     }
   })();
   return opencodeRefresh;
+}
+
+const AGY_MODELS_TIMEOUT_MS = 20_000;
+
+let refreshedAgyCatalog: string[] | null = null;
+
+/** Reads `agy models` and keeps the ids for the model selectors. */
+export async function refreshAgyModelCatalog(options: { executable?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number } = {}): Promise<boolean> {
+  const env = options.env ?? process.env;
+  try {
+    const executable = options.executable ?? findExecutable(env, AGY_EXECUTABLE_ENV, "agy");
+    if (!executable) throw new Error("agy executable not found");
+    const run = promisify(execFile)(executable, ["models"], { env, timeout: options.timeoutMs ?? AGY_MODELS_TIMEOUT_MS, killSignal: "SIGKILL" });
+    run.child.stdin?.end();
+    const models = parseAgyModels((await run).stdout);
+    // An empty list would reject every model that is not saved as an extra.
+    if (models.length === 0) throw new Error("agy models returned no models");
+    refreshedAgyCatalog = models;
+    return true;
+  } catch (error) {
+    console.warn("[owl-server] Could not refresh agy model catalog", error instanceof Error ? error.message : String(error));
+    return false;
+  }
+}
+
+/**
+ * The agy models followed by the extras saved in Settings; undefined until a refresh succeeds, so
+ * setting-time checks are skipped. Pass `catalog` only to state that nothing has been read.
+ */
+export function agyKnownModels(stored: readonly string[] = [], catalog: readonly string[] | null = refreshedAgyCatalog): ReadonlySet<string> | undefined {
+  return catalog ? new Set([...catalog, ...stored]) : undefined;
+}
+
+/** Core's model check. `storedModels` is read on every check, so a saved list applies without a restart. */
+export function harnessKnownModels(
+  storedModels: () => Readonly<Record<string, readonly string[]>>,
+): (harness: ModelHarness) => ReadonlySet<string> | undefined {
+  return (harness) => {
+    if (harness === "codex") return codexKnownModels();
+    if (harness === "opencode") return opencodeKnownModels();
+    if (harness === "agy") return agyKnownModels(storedModels().agy);
+    return undefined;
+  };
 }

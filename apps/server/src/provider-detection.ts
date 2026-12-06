@@ -1,5 +1,7 @@
 // Provider detection: determines which configured providers are currently available on this system.
 import { execFileSync } from "node:child_process";
+import { accessSync, constants, statSync } from "node:fs";
+import { isAbsolute } from "node:path";
 
 export interface DetectedProviderInfo {
   id: string;
@@ -24,6 +26,8 @@ export interface BuiltinProviderInfo {
 export interface BuiltinHarnessInfo {
   id: string;
   binaryName?: string;
+  /** Environment variable that can name the executable by absolute path. */
+  executableEnv?: string;
 }
 
 export interface CustomProviderInfo {
@@ -42,7 +46,22 @@ function resolveEnvApiKeySource(apiKeySource: string | undefined): { available: 
   return { available, detail: available ? "API key configured" : null };
 }
 
-function detectCliAvailability(binaryName: string): { available: boolean; detail: string | null } {
+function isExecutableFile(path: string): boolean {
+  try {
+    accessSync(path, constants.X_OK);
+    // A directory passes the X_OK check too.
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function detectCliAvailability(binaryName: string, executableEnv?: string): { available: boolean; detail: string | null } {
+  const configured = executableEnv ? process.env[executableEnv]?.trim() : undefined;
+  // A configured path is what Owl launches, so PATH is not consulted when it is unusable.
+  if (configured && isAbsolute(configured)) {
+    return isExecutableFile(configured) ? { available: true, detail: configured } : { available: false, detail: null };
+  }
   try {
     const path = execFileSync("which", [binaryName], { encoding: "utf8" }).trim();
     return path.length > 0 ? { available: true, detail: path } : { available: false, detail: null };
@@ -64,7 +83,7 @@ export function detectProviders(
     let detail: string | null = null;
 
     if (harness?.binaryName) {
-      ({ available, detail } = detectCliAvailability(harness.binaryName));
+      ({ available, detail } = detectCliAvailability(harness.binaryName, harness.executableEnv));
     } else if (provider.apiKeySource) {
       ({ available, detail } = resolveEnvApiKeySource(provider.apiKeySource));
     } else {
@@ -87,7 +106,7 @@ export function detectProviders(
     let detail: string | null = null;
 
     if (harness?.binaryName) {
-      ({ available, detail } = detectCliAvailability(harness.binaryName));
+      ({ available, detail } = detectCliAvailability(harness.binaryName, harness.executableEnv));
     } else {
       ({ available, detail } = resolveEnvApiKeySource(config.apiKeySource));
     }

@@ -7,7 +7,7 @@ import { roleDisplayName } from '@/lib/format';
 import { useLocale, type Locale } from '@/lib/i18n';
 import { REMAKE_TASK_TYPES, remakeLimitsToDraft, draftToRemakeLimits } from '@/lib/remake-limits.mjs';
 import { humanizeSettingsError } from '@/lib/api-error-keys.mjs';
-import { presetMatchesSettings } from '@/lib/model-presets';
+import { presetMatchesSettings, roleTakesEffort } from '@/lib/model-presets';
 import { AutoWorkEntryPanel } from '@/components/AutoWorkEntryPanel';
 import { ModelPresetsBar } from '@/components/ModelPresetsBar';
 import { OwnerInviteButton } from '@/components/OwnerInviteButton';
@@ -134,7 +134,7 @@ export function SettingsView() {
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
-  const [availableProviders, setAvailableProviders] = useState<{id: string; displayName: string; available: boolean}[]>([]);
+  const [availableProviders, setAvailableProviders] = useState<{id: string; displayName: string; harnessId: string; available: boolean}[]>([]);
   const [providerModels, setProviderModels] = useState<Record<string, string[]>>({});
   const [hybridMode, setHybridModeState] = useState<boolean | null>(null);
   const [hybridToggling, setHybridToggling] = useState(false);
@@ -182,7 +182,7 @@ export function SettingsView() {
   useEffect(() => {
     const data = settingsView.data;
     if (!data) return;
-    setAvailableProviders(data.providers.map((p) => ({ id: p.id, displayName: p.displayName, available: p.available })));
+    setAvailableProviders(data.providers.map((p) => ({ id: p.id, displayName: p.displayName, harnessId: p.harnessId, available: p.available })));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [providersKey]);
 
@@ -401,7 +401,7 @@ export function SettingsView() {
                         );
                       })()}
                     </div>
-                    {!(/router/i.test(row.provider)) && (
+                    {roleTakesEffort(row.provider, availableProviders.find((ap) => ap.id === row.provider)?.harnessId) && (
                       <div className="role-card__field role-card__field--effort">
                         <label>Effort</label>
                         <select className="select" value={row.effort} onChange={(ev) => updateRow(row.role, { effort: ev.target.value as RoleRow['effort'] })} disabled={saving}>

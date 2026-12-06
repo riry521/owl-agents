@@ -59,6 +59,8 @@ export interface MemoryNoteRow {
 /** Adapter over KnowledgeLocation, built by core.ts. */
 export interface MemoryStoragePort {
   isAvailable(): boolean;
+  /** Sits out a short outage (see KnowledgeLocation). Without it an index scan does not wait. */
+  waitUntilAvailable?(): Promise<boolean>;
   /** Throws while the storage is unavailable (same as KnowledgeLocation). */
   activeDir(): string;
   withRead<T>(operation: () => Promise<T>): Promise<T>;

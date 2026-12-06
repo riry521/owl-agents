@@ -781,6 +781,40 @@ test("a Final Manager failure after a side effect is not retried by Core, and on
   assert.equal(results.none.calls, 2);
 });
 
+test("a final check that fails with Prompt is too long is sent once and its Decision says the input was too long", async (t) => {
+  let finalCalls = 0;
+  const { db, core } = await openCore(t, () => createAgentRunner({
+    adapter: "claude-cli/v1",
+    provider: {
+      execute: async (request) => {
+        const prompt = String(request.prompt ?? request.input ?? JSON.stringify(request));
+        if (!prompt.includes(FINAL_REVIEW_MARKER)) return { adapter: request.adapter, stdout: JSON.stringify({ tasks: [] }), stderr: "", exit_code: 0, signal: null, format: "plain-text" };
+        finalCalls += 1;
+        // The result wrapper the Claude harness prints when the input exceeds the context window.
+        const stdout = JSON.stringify({ type: "result", subtype: "success", is_error: true, result: "Prompt is too long" });
+        return { adapter: request.adapter, stdout, stderr: "", exit_code: 1, signal: null, format: "provider-json" };
+      },
+    },
+  }));
+  const workId = await seedFinishedWork(core, db, [
+    { id: createUlid(), status: "completed", managerTaskId: "T1", title: "done", withReport: true },
+  ]);
+  await core.start();
+  await core.tick(workId);
+
+  assert.equal(finalCalls, 1, "the same input is not sent again");
+  assert.equal(db.get("SELECT COUNT(*) AS n FROM events WHERE work_id = ? AND type = 'recovery.started' AND json_extract(payload_json, '$.kind') = 'provider_transient'", workId).n, 0);
+  const alert = JSON.parse(db.get("SELECT payload_json FROM events WHERE work_id = ? AND type = 'system.alert' ORDER BY sequence DESC LIMIT 1", workId).payload_json);
+  assert.equal(alert.kind, "final_manager_failed");
+  const decision = db.get("SELECT reason FROM decisions WHERE work_id = ? AND status = 'open'", workId);
+  assert.ok(decision, "an open Decision");
+  const failed = JSON.parse(db.get("SELECT payload_json FROM events WHERE work_id = ? AND type = 'manager.failed'", workId).payload_json);
+  for (const text of [decision.reason, alert.message, alert.failure, failed.reason]) {
+    assert.match(text, /コンテキスト上限/u);
+    assert.doesNotMatch(text, /実行設定が不正/u);
+  }
+});
+
 test("a rate-limited final check pauses the Provider without a Decision, keeps its attempts, and reruns after the pause ends", async (t) => {
   const NOW = "2030-01-02T03:04:05.000Z";
   const limit = { resets_at: NOW, source: "event" };
@@ -1031,4 +1065,93 @@ test("the oversize log compares the report digests only, so other parts of the i
   const { seen } = await finalReportsSeen(t, { final_reports_max_chars: 4_000 }, 3, 3_000);
   assert.ok(JSON.stringify(seen).length <= 4_000);
   assert.ok(!logged.some((line) => /final check/u.test(line)), logged.join("\n"));
+});
+
+// 100 x 4 is past what clipping texts alone can fit: the duplicates and the JSON indentation have to go too.
+// A failed criterion in every Task keeps each Task out of passed_tasks, so that input reaches the last stage, which
+// writes the whole input to a file and keeps every criterion ref in the prompt. The 4,000 refs of 1,000 Tasks alone
+// are over 140,000, and at 10,000 even 160 Tasks are over, so those prompts are not sent.
+const FOUR = ["AC1", "AC2", "AC3", "AC4"];
+for (const { taskCount, criterionIds, limit, failed = false, overflow = false } of [
+  { taskCount: 40, criterionIds: ["AC1", "AC2", "AC3"], limit: 120_000 },
+  { taskCount: 100, criterionIds: FOUR, limit: 100_000 },
+  { taskCount: 160, criterionIds: FOUR, limit: 140_000 },
+  { taskCount: 160, criterionIds: FOUR, limit: 60_000 },
+  { taskCount: 160, criterionIds: FOUR, limit: 60_000, failed: true },
+  { taskCount: 1000, criterionIds: FOUR, limit: 140_000, overflow: true },
+  { taskCount: 160, criterionIds: FOUR, limit: 10_000, failed: true, overflow: true },
+]) test(`the whole final check prompt of a Work with ${taskCount} long Tasks${failed ? " that each failed a criterion" : ""} ${overflow ? "is not sent when even the input file stage is over" : "stays within"} manager_prompt_max_chars ${limit}${overflow ? "" : " and keeps what the verdict needs"}`, async (t) => {
+  const long = (label) => `${label} ${"長い説明。".repeat(200)}`;
+  const statusOf = (criterionId) => (failed && criterionId === "AC1" ? "failed" : "passed");
+  const prompts = [];
+  const { db, core } = await openCore(t, () => providerRunner(() => completeVerdict, prompts, { outputLogDir: null }), { manager_prompt_max_chars: limit });
+  const ids = Array.from({ length: taskCount }, () => createUlid());
+  const workId = await seedFinishedWork(core, db, ids.map((id, i) => ({ id, status: "completed", managerTaskId: `T${i + 1}`, title: `t${i} ${"長い件名".repeat(100)}` })));
+  const criteria = criterionIds.map((id) => ({ id, text: long(id), check: long("check"), serves: long("serves"), if_omitted: long("omitted"), check_weight: "light", weight_reason: "" }));
+  await db.createWriteLane().transact((tx) => {
+    tx.run("UPDATE works SET summary = ? WHERE id = ?", "受け入れ条件:\n- 受け入れ一\n- 受け入れ二\n\n目標:\n- 目標一\n", workId);
+    for (const id of ids) {
+      tx.run(
+        "UPDATE tasks SET acceptance_criteria_json = ?, plan_context_json = ? WHERE id = ?",
+        JSON.stringify(criteria), JSON.stringify({ context: long("context"), notes: long("notes"), necessity: { serves: long("s"), if_omitted: long("o") } }), id,
+      );
+      const base = workerReport(id);
+      insertReport(tx, workId, id, {
+        ...base,
+        work_done: long("done"),
+        changes: [{ file: `src/${id}.mjs`, action: long("changed") }],
+        remaining_issues: [{ issue: long("issue"), impact: "i", next_step: "n" }],
+        verification: { ...base.verification, acceptance: criteria.map(({ id: criterionId }) => ({ criterion_id: criterionId, status: statusOf(criterionId), evidence: long("evidence") })) },
+      });
+    }
+    return null;
+  });
+  await core.start();
+  await core.tick(workId);
+
+  if (overflow) {
+    const decision = await waitFor(() => db.get("SELECT reason FROM decisions WHERE work_id = ? AND status = 'open'", workId), { timeoutMs: 15_000 });
+    assert.equal(prompts.filter((entry) => entry.includes(FINAL_REVIEW_MARKER)).length, 0, "the Provider is not called");
+    assert.match(decision.reason, /コンテキスト上限/u);
+    assert.doesNotMatch(decision.reason, /実行設定が不正/u);
+    return;
+  }
+  const prompt = await waitFor(() => prompts.find((entry) => entry.includes(FINAL_REVIEW_MARKER)), { timeoutMs: 15_000 });
+  assert.ok(prompt.length <= limit, `prompt is ${prompt.length} characters`);
+  const input = managerInput(prompt);
+  // The Work's own criteria are in the prompt at every stage.
+  assert.deepEqual(input.context.criteria_index.filter((entry) => entry.task_id === null).map((entry) => [entry.ref, entry.text]), [["work:A1", "受け入れ一"], ["work:A2", "受け入れ二"], ["work:G1", "目標一"]]);
+  // The last stage names the file holding the whole input and keeps the ref and status of each unmet criterion.
+  const fileInput = input.context.input_file ? JSON.parse(await readFile(input.context.input_file, "utf8")) : null;
+  if (failed) assert.ok(fileInput, "a Task with a failed criterion never moves to passed_tasks, so only the input file stage fits");
+  if (fileInput) {
+    assert.deepEqual(
+      input.context.unmet_criteria.toSorted((a, b) => a.ref.localeCompare(b.ref)),
+      (failed ? ids.map((id) => ({ ref: `task:${id}:AC1`, status: "failed", requirement: "required" })) : []).toSorted((a, b) => a.ref.localeCompare(b.ref)),
+    );
+  }
+  // Every criterion ref stays in the prompt itself, the input file stage included. A compact stage lists a Task
+  // that passed everything in context.passed_tasks, whose refs are task:<task_id>:<criterion_id>.
+  const index = input.context.criteria_index;
+  assert.deepEqual(
+    [...index.map((entry) => entry.ref), ...Object.entries(input.context.passed_tasks ?? {}).flatMap(([id, task]) => task.criteria.map((criterionId) => `task:${id}:${criterionId}`))].toSorted(),
+    ["work:A1", "work:A2", "work:G1", ...ids.flatMap((id) => criteria.map((criterion) => `task:${id}:${criterion.id}`))].toSorted(),
+  );
+  // The input file stage keeps a requirement for the Work's criteria and in unmet_criteria; a passed Task criterion keeps its ref only.
+  assert.ok(index.every((entry) => entry.requirement || (fileInput && entry.ref.startsWith("task:"))));
+  const view = fileInput ?? input;
+  const passedTasks = view.context.passed_tasks ?? {};
+  for (const id of ids) {
+    const report = view.reports.find((entry) => entry.task_id === id);
+    const passedTask = passedTasks[id];
+    assert.ok(Boolean(report) !== Boolean(passedTask), `task ${id} is listed once`);
+    // A compact stage writes acceptance as { criterion_id: status }.
+    const statuses = passedTask ? passedTask.criteria.map((criterionId) => [criterionId, "passed"])
+      : Array.isArray(report.acceptance) ? report.acceptance.map(({ criterion_id, status }) => [criterion_id, status]) : Object.entries(report.acceptance);
+    assert.deepEqual(statuses, criteria.map((criterion) => [criterion.id, statusOf(criterion.id)]));
+    const digest = passedTask ?? report;
+    assert.ok(digest.work_done.startsWith("done "), digest.work_done);
+    const reportPath = digest.report_path ?? join(view.context.report_dir, digest.report_file);
+    assert.ok(JSON.parse(await readFile(reportPath, "utf8")).work_done.length >= digest.work_done.length);
+  }
 });

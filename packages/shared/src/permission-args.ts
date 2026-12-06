@@ -7,7 +7,7 @@ import { compareClaudeEntries } from "./semver.js";
 import { buildOwlApiMcpArgs } from "./owl-api-mcp-args.js";
 import { MEMORY_MCP_SERVER_NAME, mcpArgsFor } from "./owl-mcp-servers.js";
 
-export type AgentPermissionAdapter = "claude" | "codex";
+export type AgentPermissionAdapter = "claude" | "codex" | "agy";
 export type AgentPermissionRole = "advisor" | "manager" | "designer" | "worker" | "reviewer" | "curator" | "librarian";
 
 export interface AgentGuardConfiguration {
@@ -37,13 +37,17 @@ const RELAY_HOOK_TIMEOUT_SECONDS = 5;
 /** Upper bound for one PreToolUse hook run when a caller runs the hook itself (opencode). */
 export const PRE_TOOL_USE_HOOK_TIMEOUT_MS = 30_000;
 
-/** The node command that runs Owl's PreToolUse hook; throws when Owl is not built. */
-export function permissionHookCommand(owlRoot: string): { readonly executable: string; readonly script: string; readonly command: string } {
+/**
+ * The node command that runs Owl's PreToolUse hook; throws when Owl is not built.
+ * `format: "agy"` selects the hook's agy input and output format.
+ */
+export function permissionHookCommand(owlRoot: string, options: { readonly format?: "agy" } = {}): { readonly executable: string; readonly script: string; readonly command: string } {
   const script = resolve(owlRoot, "apps/server/dist/permission-hook.js");
   if (!existsSync(script) || !statSync(script).isFile()) {
     throw new Error(`Owl permission hook is missing at ${script}; build Owl before starting an agent.`);
   }
-  return { executable: process.execPath, script, command: `${quoteShell(process.execPath)} ${quoteShell(script)}` };
+  const command = `${quoteShell(process.execPath)} ${quoteShell(script)}${options.format ? ` --${options.format}` : ""}`;
+  return { executable: process.execPath, script, command };
 }
 
 /**
@@ -118,8 +122,13 @@ export function buildPreToolUseHookArgs(
 export function buildAgentPermissionArgs(
   role: AgentPermissionRole,
   adapter: AgentPermissionAdapter,
-  configuration: { readonly owlRoot: string; readonly resume?: boolean; readonly cwd?: string; readonly env?: Readonly<Record<string, string | undefined>>; readonly tokenRelay?: boolean },
+  configuration: { readonly owlRoot: string; readonly resume?: boolean; readonly cwd?: string; readonly env?: Readonly<Record<string, string | undefined>>; readonly tokenRelay?: boolean; readonly agyGuardDir?: string },
 ): string[] {
+  if (adapter === "agy") {
+    // agy reads its hook from the guard directory's .agents/hooks.json, not from arguments.
+    if (!configuration.agyGuardDir) throw new Error("agyGuardDir is required to start agy with Owl's guard.");
+    return ["--dangerously-skip-permissions", "--add-dir", configuration.agyGuardDir];
+  }
   const guardConfiguration: AgentGuardConfiguration = { owlRoot: configuration.owlRoot, role, env: configuration.env, tokenRelay: configuration.tokenRelay };
   if (adapter === "claude") {
     return [
@@ -205,7 +214,7 @@ export function agentUserInstructionEnv(
   adapter: AgentPermissionAdapter,
   env?: Readonly<Record<string, string | undefined>>,
 ): Record<string, string> {
-  if (adapter === "claude") return {};
+  if (adapter !== "codex") return {};
 
   const originalHome = codexHome(env);
   const owlDirectory = join(homedir(), ".owl");

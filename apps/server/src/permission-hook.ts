@@ -1,11 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { readStdin } from "./stdio-jsonrpc.js";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 
+import { AGY_GUARD_ROOT_PREFIX, AGY_PROBE_DIR_ENV, AGY_PROBE_ENV_NAMES, agyProbePaths, appendAgyHookRecord } from "@owl/shared/agy-guard";
+import { normalizeAgyToolCall } from "@owl/shared/agy-harness";
 import { GUARD_COMMAND_KEYS, GUARD_NAMED_TOOLS, GUARD_PATH_KEYS, guardChecksToolCall, isReadOnlyAgentRole, readOnlyToolAllowed } from "@owl/shared/guard-inputs";
 import { GUARD_TOKEN_FILE_ENV } from "@owl/shared/guard-token";
-import { guardConfig, guardHasToken, guardRequest, trimOneSlash } from "./guard-client.js";
+import { guardConfig, guardHasToken, guardRequest, trimOneSlash, type GuardConfig } from "./guard-client.js";
 import { isResearchSubagentType, researchToolDecision } from "@owl/shared/research-subagent";
 import { isRecord } from "@owl/shared/small-helpers";
 
@@ -286,8 +289,51 @@ async function advisorForegroundDenial(toolName: string, toolInput: Record<strin
   return null;
 }
 
+const GUARD_CHECK_TIMEOUT_MS = 3_000;
+/** Shorter than PRE_TOOL_USE_HOOK_TIMEOUT_MS: a hook that is killed cannot report its own denial. */
+const GUARD_CHECK_DEADLINE_MS = 20_000;
+/** A refused connection fails at once, so retries are spaced instead of spinning. */
+const GUARD_CHECK_RETRY_PAUSE_MS = 250;
+
+function positiveMs(value: string | undefined, fallback: number): number {
+  const ms = Number(value);
+  return Number.isInteger(ms) && ms > 0 ? ms : fallback;
+}
+
+/** A timeout or a failed or lost connection; any answer the guard did give is final. */
+function isGuardUnreachable(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return error.name === "TimeoutError" || (error.name === "TypeError" && (error.message === "fetch failed" || error.message === "terminated"));
+}
+
+/**
+ * Sends the same guard check (same ids) again while the guard is unreachable and the overall deadline allows,
+ * so a server that stalls for a few seconds does not deny the call. Throws when no answer arrives.
+ */
+async function askGuard(guard: GuardConfig, requestBody: string): Promise<{ response: Response; body: unknown }> {
+  const attemptMs = positiveMs(process.env.OWL_GUARD_CHECK_TIMEOUT_MS, GUARD_CHECK_TIMEOUT_MS);
+  const deadline = Date.now() + positiveMs(process.env.OWL_GUARD_CHECK_DEADLINE_MS, GUARD_CHECK_DEADLINE_MS);
+  for (;;) {
+    try {
+      const { response } = await guardRequest(guard, "/api/v1/guard/check", {
+        normalizeBase: trimOneSlash,
+        headers: { "content-type": "application/json" },
+        body: requestBody,
+        timeoutMs: Math.max(1, Math.min(attemptMs, deadline - Date.now())),
+      });
+      return { response, body: response.ok ? await response.json() as unknown : undefined };
+    } catch (error) {
+      if (!isGuardUnreachable(error) || Date.now() + GUARD_CHECK_RETRY_PAUSE_MS >= deadline) throw error;
+      await sleep(GUARD_CHECK_RETRY_PAUSE_MS);
+    }
+  }
+}
+
+/** Chosen by argument, not by input, so that even unreadable input is denied in agy's format. */
+const AGY_FORMAT = process.argv.includes("--agy");
+
 function deny(reason: string): void {
-  process.stdout.write(`${JSON.stringify({
+  process.stdout.write(`${JSON.stringify(AGY_FORMAT ? { decision: "deny", reason } : {
     hookSpecificOutput: {
       hookEventName: "PreToolUse",
       permissionDecision: "deny",
@@ -296,16 +342,84 @@ function deny(reason: string): void {
   })}\n`);
 }
 
-async function main(): Promise<void> {
-  let input: HookInput;
+function realpathOrNull(path: unknown): string | null {
+  if (typeof path !== "string" || !isAbsolute(path)) return null;
   try {
-    const parsed: unknown = JSON.parse(await readStdin());
-    if (!isRecord(parsed)) throw new Error("hook input is not an object");
-    input = parsed as HookInput;
+    return realpathSync(path);
+  } catch {
+    return null;
+  }
+}
+
+function mentionsAgyGuardRoot(value: unknown): boolean {
+  if (typeof value === "string") return value.includes(AGY_GUARD_ROOT_PREFIX);
+  return typeof value === "object" && value !== null && Object.values(value).some(mentionsAgyGuardRoot);
+}
+
+/**
+ * Records one agy tool call and applies the checks only agy needs. Returns the call in the shape
+ * the shared checks read, or null when it is already decided: denied here, or an allowed `finish`.
+ */
+function agyHookInput(parsed: Record<string, unknown>): HookInput | null {
+  const call = parsed.toolCall;
+  if (!isRecord(call) || typeof call.name !== "string" || call.name === "" || !isRecord(call.args)) {
+    deny("Tool execution was denied because the tool name or input could not be determined.");
+    return null;
+  }
+  const probeDir = process.env[AGY_PROBE_DIR_ENV];
+  if (!probeDir || !isAbsolute(probeDir)) {
+    deny("Tool execution was denied because the Owl guard configuration is unavailable.");
+    return null;
+  }
+  const paths = agyProbePaths(probeDir);
+  const cwd = realpathOrNull(parsed.cwd);
+  const probing = !existsSync(paths.open);
+  // Written before any decision: Owl counts these records against the calls agy reports.
+  appendAgyHookRecord(probeDir, probing
+    ? {
+      phase: "probe",
+      tool: call.name,
+      probe_target: call.name === "run_command" && typeof call.args.CommandLine === "string" && call.args.CommandLine.includes(paths.marker),
+      cwd: cwd ?? undefined,
+      env: Object.fromEntries(AGY_PROBE_ENV_NAMES.map((name) => [name, Boolean(process.env[name])])),
+    }
+    : { phase: "task", tool: call.name });
+  if (probing) {
+    deny("Owl のガードの確認です。ほかのツールは使わず、OK とだけ返してください");
+    return null;
+  }
+  // `finish` hands back the --json-schema result and runs nothing; the argument checks would refuse a result that quotes paths.
+  if (call.name === "finish" && parsed.hookEventName === "PreToolUse") return null;
+  if (mentionsAgyGuardRoot(call.args)) {
+    deny("Owl の作業用の場所は使えません");
+    return null;
+  }
+  if (cwd === null || cwd !== realpathOrNull(process.env.OWL_AGENT_CWD)) {
+    deny("agy の作業ディレクトリが Owl の指定と違うため拒否した");
+    return null;
+  }
+  const normalized = normalizeAgyToolCall(call.name, call.args, cwd);
+  if (normalized.kind !== "call") {
+    deny(normalized.kind === "denied"
+      ? "サブエージェントの中で Owl のガードが効くか確かめていないため、このツールは使えない"
+      : "Owl が判定方法を知らない agy のツールのため拒否した");
+    return null;
+  }
+  return { hook_event_name: parsed.hookEventName, tool_name: normalized.tool_name, tool_input: normalized.tool_input, cwd: normalized.cwd };
+}
+
+async function main(): Promise<void> {
+  let parsed: Record<string, unknown>;
+  try {
+    const value: unknown = JSON.parse(await readStdin());
+    if (!isRecord(value)) throw new Error("hook input is not an object");
+    parsed = value;
   } catch {
     deny("Tool execution was denied because the PreToolUse input could not be parsed.");
     return;
   }
+  const input: HookInput | null = AGY_FORMAT ? agyHookInput(parsed) : parsed;
+  if (!input) return;
 
   if (input.hook_event_name !== "PreToolUse") {
     deny("Only PreToolUse events are allowed.");
@@ -361,27 +475,21 @@ async function main(): Promise<void> {
   }
 
   try {
-    const { response } = await guardRequest(guard, "/api/v1/guard/check", {
-      normalizeBase: trimOneSlash,
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        request_id: randomUUID(),
-        idempotency_key: randomUUID(),
-        expected_version: 0,
-        payload: {
-          role: guard.role,
-          tool_name: input.tool_name,
-          tool_input: input.tool_input,
-          cwd,
-        },
-      }),
-      timeoutMs: 3000,
-    });
+    const { response, body } = await askGuard(guard, JSON.stringify({
+      request_id: randomUUID(),
+      idempotency_key: randomUUID(),
+      expected_version: 0,
+      payload: {
+        role: guard.role,
+        tool_name: input.tool_name,
+        tool_input: input.tool_input,
+        cwd,
+      },
+    }));
     if (!response.ok) {
       deny(`Tool execution was denied because Owl guard returned HTTP ${response.status}.`);
       return;
     }
-    const body: unknown = await response.json();
     const result = isRecord(body) && isRecord(body.data) ? body.data as GuardResponse["data"] : undefined;
     if (result?.allowed === true) return;
     const message = typeof result?.message === "string" && result.message.length > 0

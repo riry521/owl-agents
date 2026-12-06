@@ -23,7 +23,7 @@ function loadModelPresets() {
   return loaded.exports;
 }
 
-const { presetMatchesSettings, presetToRoleInputs } = loadModelPresets();
+const { presetMatchesSettings, presetToRoleInputs, roleTakesEffort } = loadModelPresets();
 
 function role(role, provider, model, effort, catalog_version = '1.0.0') {
   return { role, provider, model, effort, catalog_version };
@@ -73,6 +73,15 @@ test('presetToRoleInputs strips catalog_version and keeps the four settings fiel
     assert.equal(typeof input.model, 'string');
     assert.equal(typeof input.effort, 'string');
   }
+});
+
+test('roleTakesEffort is false for agy and router providers, true for the others', () => {
+  assert.equal(roleTakesEffort('agy', 'agy'), false);
+  assert.equal(roleTakesEffort('openrouter', 'claude'), false);
+  assert.equal(roleTakesEffort('anthropic', 'claude'), true);
+  assert.equal(roleTakesEffort('openai', 'codex'), true);
+  assert.equal(roleTakesEffort('opencode', 'opencode'), true);
+  assert.equal(roleTakesEffort('unlisted-provider', undefined), true);
 });
 
 test('the custom provider harness choices include opencode', () => {

@@ -6,18 +6,22 @@ import { test } from "node:test";
 
 import { resolveRoleModel } from "../../packages/core/dist/workflow-engine.js";
 import { createUlid } from "../../packages/db/dist/index.js";
+import { AppSettingsStore } from "../../apps/server/dist/app-settings-store.js";
 import {
+  agyKnownModels,
   codexKnownModels,
+  harnessKnownModels,
   mergeOfficialModels,
   opencodeKnownModels,
   parseAnthropicModels,
   parseOpencodeModels,
   readCodexModelCatalog,
+  refreshAgyModelCatalog,
   refreshCodexModelCatalog,
   refreshOpencodeModelCatalog,
 } from "../../apps/server/dist/model-catalog.js";
 import { readFakeOpencodeLog, writeFakeOpencode } from "../helpers/fake-opencode.mjs";
-import { CODEX_BUILTIN_MODELS, DEFAULT_HARNESS_MODELS } from "../../packages/shared/dist/index.js";
+import { CODEX_BUILTIN_MODELS, DEFAULT_HARNESS_MODELS, parseAgyModels } from "../../packages/shared/dist/index.js";
 import { DEFAULT_CHILD_RUN_SETTINGS } from "../../packages/shared/dist/child-runs.js";
 import { createTestCore } from "../helpers/core.mjs";
 import { createTestDatabase } from "../helpers/db.mjs";
@@ -372,4 +376,56 @@ test("the opencode model catalog comes from a private serve, drops disabled mode
     assert.equal(worker.provider, "opencode");
     assert.equal(worker.model, "anthropic/claude-x");
   });
+});
+
+test("agy model ids are the part before the tab; progress, blank and duplicate lines are dropped", () => {
+  const stdout = "Fetching models...\nfake-agy-fast\tFake Fast\n\n\tno id\nfake-agy-deep\tFake Deep\r\nfake-agy-fast\tFake Fast\n";
+  assert.deepEqual(parseAgyModels(stdout), ["fake-agy-fast", "fake-agy-deep"]);
+});
+
+async function writeFakeAgyModels(t, body) {
+  const executable = join(await tempDir(t, "owl-fake-agy-"), "agy");
+  await writeFile(executable, `#!${process.execPath}\n${body}`);
+  await chmod(executable, 0o755);
+  return executable;
+}
+
+test("an agy models run that is missing, fails, lists nothing or hangs resolves false", async (t) => {
+  const warn = t.mock.method(console, "warn", () => undefined);
+  assert.equal(await refreshAgyModelCatalog({ env: { PATH: "" } }), false);
+  assert.equal(await refreshAgyModelCatalog({ executable: await writeFakeAgyModels(t, "process.exit(1);") }), false);
+  assert.equal(await refreshAgyModelCatalog({ executable: await writeFakeAgyModels(t, "console.log('no models');") }), false);
+  assert.equal(await refreshAgyModelCatalog({ executable: await writeFakeAgyModels(t, "setInterval(() => {}, 1000);"), timeoutMs: 200 }), false);
+  assert.equal(warn.mock.callCount(), 4);
+});
+
+test("agy models saved in Settings are listed and accepted, and a later save is checked without a restart", async (t) => {
+  t.mock.method(console, "warn", () => undefined);
+  t.mock.method(globalThis, "fetch", async () => { throw new Error("offline"); });
+  const executable = await writeFakeAgyModels(t, `if (process.argv[2] !== "models") process.exit(1);
+process.stdout.write("fake-agy-fast\\tFake Fast\\nfake-agy-deep\\tFake Deep\\n");`);
+  assert.equal(await refreshAgyModelCatalog({ env: { PATH: "", OWL_AGY_EXECUTABLE: executable } }), true);
+
+  const root = await tempDir(t, "owl-agy-settings-");
+  const appSettings = new AppSettingsStore(root, join(root, "store"));
+  appSettings.setProviderModels("agy", ["fake-agy-extra"]);
+  const listed = (await mergeOfficialModels(appSettings.getProviderModels(), {})).agy;
+  assert.deepEqual(listed, ["fake-agy-fast", "fake-agy-deep", "fake-agy-extra"]);
+
+  await withCore(t, { knownModels: harnessKnownModels(() => appSettings.getProviderModels()) }, async (core) => {
+    const worker = () => core.getModelSettings().roles.find(({ role }) => role === "worker");
+    const saveWorker = async (model) => updateRoles(core, { worker: { provider: "agy", model } });
+    for (const model of listed) {
+      await saveWorker(model);
+      assert.equal(worker().model, model);
+    }
+    await assert.rejects(() => saveWorker("fake-agy-later"), (error) => error?.details?.reason?.code === "core.model_unavailable");
+    appSettings.setProviderModels("agy", ["fake-agy-extra", "fake-agy-later"]);
+    await saveWorker("fake-agy-later");
+    assert.equal(worker().model, "fake-agy-later");
+  });
+});
+
+test("before the agy catalog is read, agy models are not checked", () => {
+  assert.equal(agyKnownModels(["fake-agy-extra"], null), undefined);
 });

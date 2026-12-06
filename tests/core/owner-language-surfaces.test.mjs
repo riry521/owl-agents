@@ -69,6 +69,15 @@ test("runtime and Provider failures are explained in the language", () => {
   assert.equal(formatRuntimeError(null), "Agent処理に失敗しました。設定とログを確認してください。");
 });
 
+test("an input over the context limit is shown as too long, not as invalid run settings", () => {
+  // The generic provider message names the executable, which would otherwise read as a settings problem.
+  const marked = Object.assign(new Error("Check the locked executable, credentials, and provider logs."), { error_key: "provider_failed:context_length_exceeded" });
+  for (const error of [marked, new Error("Executor reported an error", { cause: "Prompt is too long" }), "Prompt is too long"]) {
+    assert.match(formatRuntimeFailure(error, "Worker"), /Worker.*コンテキスト上限/u);
+    assert.match(formatRuntimeFailure(error, "Reviewer", "en"), /exceeded the model context limit/u);
+  }
+});
+
 test("runtime failure classification reads HTTP status codes only as whole numbers", () => {
   const conflict = new Error("Task 01M3FA5381RE3K7297QJPDEH3BのWorktree準備に失敗しました。原因: Task worktree conflicts with the Work branch");
   assert.match(formatRuntimeFailure(conflict, "Workflow", "en"), /Cause: .*conflicts with the Work branch/u);

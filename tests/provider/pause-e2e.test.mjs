@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 
@@ -7,6 +7,7 @@ import { NoopGitGateway, WorkflowEngine, createProviderPauseController, createPr
 import * as runtime from "../../packages/agent-runtime/dist/index.js";
 import { createTestCore } from "../helpers/core.mjs";
 import { createTestDatabase } from "../helpers/db.mjs";
+import { linkPermissionHook, readFakeAgyLog, writeFakeAgy } from "../helpers/fake-agy.mjs";
 import { criteriaFor, necessityFor, withNecessity } from "../helpers/necessity.mjs";
 import { tempDir } from "../helpers/temp.mjs";
 const NOW = "2030-01-02T03:04:05.000Z";
@@ -454,4 +455,121 @@ test("overloaded and HTTP 529 failures retry as transient without pausing the Pr
   assert.equal(attempts, 3);
   assert.equal(temp.db.get("SELECT status FROM tasks WHERE id = ?", taskId).status, "completed");
   assert.equal(temp.db.get("SELECT COUNT(*) AS count FROM events WHERE type = 'provider.paused'").count, 0);
+});
+
+/** The real agy harness and the real permission hook; only the agy executable is fake. */
+async function agyRunner(temp, runs) {
+  await linkPermissionHook(temp.root);
+  const tokenFile = join(temp.root, "guard-token");
+  await writeFile(tokenFile, "dummy");
+  const logPath = join(temp.root, "agy.jsonl");
+  const runner = runtime.createAgentRunner({
+    adapter: "agy-cli/v1",
+    executablePath: await writeFakeAgy(temp.root),
+    model: "fake-agy-model",
+    outputLogDir: null,
+    env: { PATH: process.env.PATH ?? "", HOME: temp.root, OWL_ROOT: temp.root, FAKE_AGY_LOG: logPath, FAKE_AGY_STATE_DIR: temp.root, FAKE_AGY_SCENARIO: JSON.stringify({ worker: runs }) },
+    guardToken: () => ({ file: tokenFile, release() {} }),
+  });
+  return { runner, log: () => readFakeAgyLog(logPath) };
+}
+
+const agyReport = {
+  kind: "report", schema_version: "1.1.0", invocation_id: "<will be filled>", result: "success", work_done: "Wrote out.md.",
+  delegation: { decomposition: "Kept together.", delegated: [], own_subagents_used: false, tool_subagents: [], retained: [{ part: "Whole Task", reason: "One file." }] },
+  changes: [{ file: "out.md", action: "created by agy" }],
+  verification: { status: "passed", method: "Read the file.", acceptance: [{ criterion_id: "AC1", status: "passed", evidence: "ok", unverifiable_reason: null, shortfall_reason: null }], checks: [], integration_check: null },
+  remaining_issues: [], next_action: "none", needs_replanning: false, question_for_manager: null, skills_used: [], skill_proposals: [], pending_process: null, external_blocker: null,
+};
+
+const agySuccess = { turns: [[{ write: { path: "out.md", content: "# Result\n\nDone by agy.\n" } }, { result: { structured_output: agyReport } }]] };
+
+test("a Task whose worker uses agy completes through the real agy harness", async (t) => {
+  const temp = await temporaryDatabase(t);
+  const clock = fakeClock();
+  const { workId } = await seedWork(temp.db, clock, { workerProvider: "agy" });
+  const agy = await agyRunner(temp, [agySuccess]);
+  const results = [];
+  const { workflow } = makeWorkflow(temp, clock, workId, {
+    runWorker: async (request) => {
+      const result = await agy.runner.runWorker(request);
+      results.push(result);
+      return result;
+    },
+  });
+  const taskId = temp.db.get("SELECT id FROM tasks WHERE manager_task_id = 'WORK'").id;
+
+  await workflow.resolveDependencies(workId);
+  await workflow.launchReady(workId);
+  await workflow.drainPipelines();
+
+  assert.equal(temp.db.get("SELECT status FROM tasks WHERE id = ?", taskId).status, "completed", JSON.stringify(results));
+  assert.match(await readFile(join(temp.root, "worktrees", taskId, "out.md"), "utf8"), /Done by agy/u);
+  // The report is the one agy answered with in structured_output.
+  assert.equal(results[0].report.changes[0].action, "created by agy");
+  const starts = (await agy.log()).filter((entry) => entry.type === "start");
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0].agent_env.OWL_AGENT_ROLE, "worker");
+});
+
+/** One agy Task whose first launch is `failedRun`; later launches succeed. */
+async function pausedAgyWork(t, failedRun) {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse(NOW) });
+  const temp = await temporaryDatabase(t);
+  const clock = fakeClock();
+  const { workId } = await seedWork(temp.db, clock, { workerProvider: "agy" });
+  const agy = await agyRunner(temp, [failedRun, agySuccess]);
+  const results = [];
+  // Counted at the start: waitUntil polls event-loop turns, too few for a real agy process to finish.
+  let attempts = 0;
+  const workflow = makeWorkflow(temp, clock, workId, {
+    runWorker: async (request) => {
+      attempts += 1;
+      const result = await agy.runner.runWorker(request);
+      results.push(result);
+      return result;
+    },
+  });
+  const taskStatus = () => temp.db.get("SELECT status FROM tasks WHERE manager_task_id = 'WORK'").status;
+  await workflow.workflow.resolveDependencies(workId);
+  await workflow.workflow.launchReady(workId);
+  await workflow.workflow.drainPipelines();
+  assert.equal(taskStatus(), "ready", JSON.stringify(results));
+  return { ...workflow, clock, results, taskStatus, retried: () => waitUntil(() => attempts === 2, "agy Task retry") };
+}
+
+test("agy quota output pauses the agy Provider, then the Task completes after the backoff probe", async (t) => {
+  // "insufficient_quota" shows that the configured pattern outranks the built-in rule for that word.
+  const { workflow, store, events, clock, results, taskStatus, retried } = await pausedAgyWork(t, {
+    turns: [[{ result: { status: "ERROR", exit_code: 1, stderr: "RESOURCE_EXHAUSTED: insufficient_quota" } }]],
+  });
+  const [pause] = store.list();
+  assert.equal(pause.provider, "agy");
+  assert.equal(pause.last_error_key, "provider_failed:rate_limited");
+  assert.equal(Date.parse(pause.resume_at) - Date.parse(clock.now()), 15 * 60_000);
+
+  t.mock.timers.setTime(Date.parse(clock.now()) + 15 * 60_000);
+  await clock.advance(15 * 60_000);
+  await retried();
+  await workflow.drainPipelines();
+  assert.equal(taskStatus(), "completed", JSON.stringify(results));
+  assert.deepEqual(store.list(), []);
+  assert.deepEqual(events, ["provider.paused", "provider.resumed"]);
+});
+
+test("agy login expiry pauses with login_required and resumes on demand", async (t) => {
+  const { workflow, controller, store, events, results, taskStatus, retried } = await pausedAgyWork(t, {
+    probe_result: { status: "ERROR", error: "UNAUTHENTICATED: please log in again", exit_code: 1 },
+  });
+  assert.equal(store.list()[0].provider, "agy");
+  assert.equal(store.list()[0].last_error_key, "provider_failed:login_required");
+  assert.match(store.list()[0].last_error, /agy にログインし直してから再開してください/u);
+
+  t.mock.timers.setTime(Date.parse(NOW) + 1_000);
+  await controller.resumeNow("agy");
+  await retried();
+  await workflow.drainPipelines();
+  assert.equal(taskStatus(), "completed", JSON.stringify(results));
+  assert.deepEqual(store.list(), []);
+  assert.deepEqual(events, ["provider.paused", "provider.resumed"]);
 });

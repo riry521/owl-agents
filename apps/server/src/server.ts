@@ -8,7 +8,7 @@ import { scrubLegacySettings } from "./app-settings-store.js";
 import { createExternalAgentRunner, createHybridExecutorRuntime } from "./agent-runner.js";
 import { isProcessAlive } from "./process-state.js";
 import { readProcessIdentity } from "@owl/core/dist/process-identity.js";
-import { refreshCodexModelCatalog, refreshOpencodeModelCatalog } from "./model-catalog.js";
+import { refreshAgyModelCatalog, refreshCodexModelCatalog, refreshOpencodeModelCatalog } from "./model-catalog.js";
 import {
   assertStaticExport,
   resolveDataDir,
@@ -35,7 +35,7 @@ import { prepareConnectorConfig } from "./secret-config.js";
 import { resolveInstanceId } from "@owl/shared/instance-id";
 import { classifyProviderFailure, executorProviderError } from "@owl/agent-runtime";
 
-const SERVER_VERSION = "0.18.2";
+const SERVER_VERSION = "0.19.0";
 /** Extra time after the deadline before the watchdog thread sends SIGKILL. */
 const SHUTDOWN_KILL_GRACE_MS = 5_000;
 
@@ -521,6 +521,7 @@ async function startServerLocked(options: ServerOptions, guardApiBase: string, r
   if (providerMode() !== "stub") {
     void refreshCodexModelCatalog();
     void refreshOpencodeModelCatalog();
+    void refreshAgyModelCatalog();
   }
   return { pid: process.pid, port: options.port, bind: options.bind, dataDir, pidFile, stateFile, http, shutdown };
 }

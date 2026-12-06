@@ -10,7 +10,7 @@ import { detectTestRun, markerReader, testDetectionMarkerDigest, testDetectionRu
 import { DEFAULT_TEST_DETECTION_RULES, type TestDetectionRules } from "./test-detection-rules.js";
 import { execInstallQuery, gatedTestRunner, type TestSetupRunEntry } from "./test-setup-install-guard.js";
 import { approvedInstallArgvs } from "./test-environment.js";
-import { testSetupSettings } from "./test-setup-settings.js";
+import { testSetupSettings, withDefaultConcurrency } from "./test-setup-settings.js";
 import {
   diffSnapshots,
   listCheckoutFiles,
@@ -573,7 +573,7 @@ export class TestSetupService {
           const wanted = output.confirm_files.filter((file) => existing.includes(file) || runOnly.test_patterns.some((glob) => matchesGlobWithDots(file, glob)));
           const picked = [...new Set(wanted.flatMap((file) => targets.targetOf(file) ?? []))];
           const files = (picked.length > 0 ? picked : targets.targets).slice(0, settings.max_confirm_files);
-          return files.length === 0 ? null : runTestFiles({ root: input.checkout, files, settings: runOnly, run });
+          return files.length === 0 ? null : runTestFiles({ root: input.checkout, files, settings: withDefaultConcurrency(runOnly, settings), run });
         })();
     if (execution === null) {
       const hint = runOnly.cwd === "." ? "" : "。test_patterns と confirm_files はチェックアウトの根からの相対パスで書きます";

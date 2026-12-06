@@ -3,7 +3,7 @@ import { access } from "node:fs/promises";
 import { constants } from "node:fs";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
 
-import { OPENCODE_EXECUTABLE_ENV, builtinProviderHarness, DEFAULT_HARNESS_MODELS, type ModelHarness } from "@owl/shared";
+import { AGY_ADAPTER, AGY_EXECUTABLE_ENV, OPENCODE_EXECUTABLE_ENV, builtinProviderHarness, DEFAULT_HARNESS_MODELS, type ModelHarness } from "@owl/shared";
 
 import { AppSettingsStore } from "./app-settings-store.js";
 import { providerMode } from "./config.js";
@@ -18,6 +18,7 @@ const HARNESS_LAUNCH = {
   claude: { adapter: "claude-cli/v1", executableEnv: "OWL_CLAUDE_EXECUTABLE" },
   codex: { adapter: "codex-cli/v1", executableEnv: "OWL_CODEX_EXECUTABLE" },
   opencode: { adapter: "opencode-serve/v1", executableEnv: OPENCODE_EXECUTABLE_ENV },
+  agy: { adapter: AGY_ADAPTER, executableEnv: AGY_EXECUTABLE_ENV },
 } as const satisfies Record<ProviderHarness, { adapter: string; executableEnv: string }>;
 
 export interface ProviderSelection {
@@ -38,6 +39,7 @@ function harnessForAdapter(value: string | undefined): ProviderHarness | null {
   if (normalized === "claude" || normalized === "claude-cli/v1") return "claude";
   if (normalized === "codex" || normalized === "codex-cli/v1") return "codex";
   if (normalized === "opencode" || normalized === HARNESS_LAUNCH.opencode.adapter) return "opencode";
+  if (normalized === "agy" || normalized === HARNESS_LAUNCH.agy.adapter) return "agy";
   return null;
 }
 
@@ -111,9 +113,9 @@ export function providerSelection(owlRoot: string): ProviderSelection {
       source: rawAdapter ? "OWL_PROVIDER_ADAPTER" : "OWL_PROVIDER_ID",
     };
   }
-  // opencode has no default model: its model ids are provider/model pairs the user's opencode setup defines.
+  // opencode and agy have no default model: the ids they accept come from the user's own setup of that CLI.
   const model = process.env.OWL_PROVIDER_MODEL?.trim()
-    || (explicitHarness === "opencode" ? "" : DEFAULT_HARNESS_MODELS[explicitHarness]);
+    || (explicitHarness === "opencode" || explicitHarness === "agy" ? "" : DEFAULT_HARNESS_MODELS[explicitHarness]);
   const { adapter, executableEnv } = HARNESS_LAUNCH[explicitHarness];
   return {
     mode,
@@ -167,6 +169,7 @@ export function providerConfigurationIssue(selection: ProviderSelection, executa
     return process.env.OWL_PROVIDER_ADAPTER?.trim() ? M.adapterInvalid() : M.adapterUnresolved();
   }
   if (selection.harness === "opencode" && !selection.model) return M.opencodeModelMissing();
+  if (selection.harness === "agy" && !selection.model) return M.agyModelMissing();
   const configured = providerExecutableFromEnvironment(selection);
   if (configured && !isAbsolute(configured)) return M.executableNotAbsolute({ env: selection.executableEnv });
   if (!executable) {

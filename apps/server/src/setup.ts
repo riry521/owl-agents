@@ -135,7 +135,7 @@ export async function runSetup(): Promise<{ command: string; status: string; con
     const version = processSkillsPack.version ? ` ${processSkillsPack.version}` : "";
     stdout.write(cliText(`プロセススキル: superpowers${version}（${source}）を使います\n\n`, `Process skills: using superpowers${version} (${source})\n\n`));
   } else {
-    const installable = provider.mode !== "stub" && !providerIssue && provider.harness && provider.harness !== "opencode" ? [provider.harness] : (["claude", "codex"] as const);
+    const installable = provider.mode !== "stub" && !providerIssue && provider.harness && provider.harness !== "opencode" && provider.harness !== "agy" ? [provider.harness] : (["claude", "codex"] as const);
     stdout.write(cliText('superpowers が入っていないため、プロセススキルは使いません。使う場合は次のコマンドで導入してください（導入後は自動で検出します）:\n', 'Process skills are unavailable because superpowers is not installed. Install it with the following command to enable automatic detection:\n'));
     for (const harness of installable) {
       stdout.write(`  ${PROCESS_SKILLS_INSTALL_COMMANDS[harness]}\n`);

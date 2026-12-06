@@ -169,12 +169,14 @@ function normalizeProvider(provider: string): string {
   if (normalized === "claude" || normalized === "anthropic") return "anthropic";
   if (normalized === "codex" || normalized === "openai/codex" || normalized === "openai") return "openai";
   if (normalized === "opencode") return "opencode";
+  if (normalized === "agy") return "agy";
   return normalized;
 }
 
 function providerLabel(provider: string): string {
   if (provider === "anthropic") return "Anthropic";
   if (provider === "openai") return "OpenAI";
+  if (provider === "agy") return "Antigravity (agy)";
   return provider;
 }
 

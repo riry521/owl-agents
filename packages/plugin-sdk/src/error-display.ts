@@ -30,6 +30,27 @@ export function formatIntegrationError(service: string, error: unknown, language
   return t.other(label, safe);
 }
 
+/**
+ * `formatIntegrationError` under the side the failure came from: `platform`
+ * when the error carries the mark of its SDK or of a request to it, else Owl.
+ * Why not default to the platform: requests to Core and Owl's own failures
+ * carry no mark, and a bare socket code such as ECONNRESET is one of them.
+ */
+export function formatConnectorError(platform: "Slack" | "Discord", error: unknown, language: OwlLanguage = "ja"): string {
+  return formatIntegrationError(isPlatformError(error) ? platform : "Owl", error, language);
+}
+
+function isPlatformError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const code = String((error as { code?: unknown }).code ?? "");
+  // slack_*: @slack/socket-mode and @slack/web-api. Discord's libraries mark the
+  // name instead. fetch (UND_ERR_*, "fetch failed", AbortError) is only used
+  // toward the platforms; Core is reached over node:http.
+  return /^(?:slack_|UND_ERR_)|^platform_download_error$/u.test(code)
+    || /^(?:DiscordAPIError|Discordjs|HTTPError|RateLimitError|AbortError)/u.test(error.name)
+    || error.message === "fetch failed";
+}
+
 const INTEGRATION_ERROR_TEXT: Readonly<Record<OwlLanguage, {
   readonly fallbackService: string;
   readonly auth: (label: string) => string;

@@ -64,6 +64,7 @@ import {
 import {
   DEFAULT_HARNESS_MODELS,
   designDocumentPath,
+  taskReportPath,
   usageJson,
 } from "@owl/shared";
 import { rethrowUnlessRateLimited } from "./provider-pause-controller";
@@ -91,7 +92,7 @@ import type { WorkspaceLayout } from "./workspace-layout.js";
 import type { SkillBox } from "./skill-box";
 import type { DecisionService } from "./decision";
 import type { RuleRole } from "./rule-store";
-import { CommandMutation, FINAL_REPORTS_MAX_CHARS, INITIAL_PLAN_MAX_ATTEMPTS, delay, INITIAL_PLAN_RETRY_DELAY_MS, WorkDbRow, StoppableRun, isRecordedProcessGone, AGENT_STOP_WAIT_MS, OWNER_STOP_CONFIRM_FACTOR, isRecord, WorkNotRunningAbort, parseStringArray, managerTaskView, storedVerificationSpec, mergeConflictFiles, insertInstructionReply, firstLine, humanizeUnexpected, parseStoredJsonObject, FinalManagerOutcome, FINAL_MANAGER_MAX_ATTEMPTS, finalManagerErrorResult, extractManagerRequestIds, MANAGER_PAUSED_AT_START, addManagerRules, sideEffectFailureFields, SIDE_EFFECT_FAILURE_PREFIX, isRateLimitedAgentRunResult, extractManagerWorkRules } from "./core-shared.js";
+import { CommandMutation, FINAL_REPORTS_MAX_CHARS, FINAL_WORK_DONE_GIST_CHARS, MANAGER_PROMPT_MAX_CHARS, INITIAL_PLAN_MAX_ATTEMPTS, delay, INITIAL_PLAN_RETRY_DELAY_MS, WorkDbRow, StoppableRun, isRecordedProcessGone, AGENT_STOP_WAIT_MS, OWNER_STOP_CONFIRM_FACTOR, isRecord, WorkNotRunningAbort, parseStringArray, managerTaskView, storedVerificationSpec, mergeConflictFiles, insertInstructionReply, firstLine, humanizeUnexpected, parseStoredJsonObject, FinalManagerOutcome, FINAL_MANAGER_MAX_ATTEMPTS, finalManagerErrorResult, extractManagerRequestIds, MANAGER_PAUSED_AT_START, addManagerRules, sideEffectFailureFields, SIDE_EFFECT_FAILURE_PREFIX, isRateLimitedAgentRunResult, extractManagerWorkRules } from "./core-shared.js";
 
 /**
  * The Core members the Manager's command center uses. Core implements this, so the class does not depend on core.ts
@@ -1294,6 +1295,7 @@ export class ManagerOrchestrator {
         owner_replan_kind: ownerReplanKind,
         work,
         ...this.host.processSkillsRequestContext(),
+        prompt_max_chars: this.managerPromptMaxChars(), prompt_input_dir: taskReportPath(this.host.dataDir, workId),
         failed_task_ids: [...failedTaskIds],
         // The root failed Tasks as the Manager reads every Task (no hashes,
         // worktree paths or leases), and per Task why it failed.
@@ -2016,7 +2018,7 @@ export class ManagerOrchestrator {
         mode: "finalize" as const,
         memory_mode: "pages" as const,
         commit_language: this.host.db.get<{ commit_language: "ja" | "en" | null }>("SELECT projects.commit_language FROM works JOIN projects ON projects.id = works.project_id WHERE works.id = ?", workId)?.commit_language ?? null,
-        context: { mode: "finalize", trigger: { kind: "final_check" }, work_id: workId, tasks: managerTasks, reports, work_verification: workVerificationContext, work_review: workReview, criteria_relaxations: criteriaRelaxationsOfWork(this.host.db, workId), removed_owner_criteria: this.removedOwnerCriteriaOfWork(workId), criteria_index: criteriaIndex as unknown as JsonObject[], goal_shortfalls: goalShortfallsOfWork(this.host.db, workId) as unknown as JsonObject[], design_documents: this.completedDesignDocuments(workId), backlog_items: listInProgressBacklogItemsOfWork(this.host.db, workId).map(({ id, file, line, problem, suggestion }) => ({ id, file, line, problem, suggestion })), ...this.host.processSkillsRequestContext() },
+        context: { mode: "finalize", trigger: { kind: "final_check" }, work_id: workId, tasks: managerTasks, reports, work_verification: workVerificationContext, work_review: workReview, criteria_relaxations: criteriaRelaxationsOfWork(this.host.db, workId), removed_owner_criteria: this.removedOwnerCriteriaOfWork(workId), criteria_index: criteriaIndex as unknown as JsonObject[], goal_shortfalls: goalShortfallsOfWork(this.host.db, workId) as unknown as JsonObject[], design_documents: this.completedDesignDocuments(workId), backlog_items: listInProgressBacklogItemsOfWork(this.host.db, workId).map(({ id, file, line, problem, suggestion }) => ({ id, file, line, problem, suggestion })), prompt_max_chars: this.managerPromptMaxChars(), prompt_input_dir: taskReportPath(this.host.dataDir, workId), ...this.host.processSkillsRequestContext() },
       };
       // The limit covers the report digests only, so only they are compared; tasks, criteria_index and the rest would trip it on every large Work.
       const reportChars = JSON.stringify(reports).length;
@@ -2052,6 +2054,10 @@ export class ManagerOrchestrator {
    */
   finalInputMaxChars(): number {
     return this.host.options.dispatcher?.final_reports_max_chars ?? FINAL_REPORTS_MAX_CHARS;
+  }
+
+  managerPromptMaxChars(): number {
+    return this.host.options.dispatcher?.manager_prompt_max_chars ?? MANAGER_PROMPT_MAX_CHARS;
   }
 
   /** The latest stored Worker report of each completed Task, with the file its full text was written to. */
@@ -2101,10 +2107,13 @@ export class ManagerOrchestrator {
       if (JSON.stringify(candidate).length <= limit) return candidate;
     }
     // Even one-character texts do not fit: keep only the identity, the
-    // acceptance status and where the full report is.
-    return digests(1).map(({ task_id, status, report_path, verification_status, acceptance }) => ({
+    // acceptance status, a gist of the result and where the full report is.
+    // The whole prompt is fitted to manager_prompt_max_chars later, so the
+    // gist is not dropped here.
+    return digests(FINAL_WORK_DONE_GIST_CHARS).map(({ task_id, status, report_path, verification_status, acceptance, work_done }) => ({
       task_id, status, report_path, verification_status,
       acceptance: (acceptance as JsonObject[]).map(({ criterion_id, status: criterionStatus }) => ({ criterion_id, status: criterionStatus })),
+      work_done,
     }));
   }
 

@@ -249,7 +249,7 @@ Details are in [docs/operations.md](docs/operations.md).
 
 ### Keeping it running
 
-- **Rate limits.** When a provider answers with a rate limit (for example HTTP 429), Owl pauses that provider and resumes automatically after the reset time, or after a backoff of 15, 30 and 60 minutes when none is given. A 429 with no error code and no usage-limit message is treated as a temporary limit: the run retries a few times first (`OWL_PROVIDER_RATE_LIMIT_RETRY_MAX`, `OWL_PROVIDER_RATE_LIMIT_RETRY_DELAY_MS`; see `.env.example`), and the provider's raw error is recorded with the run.
+- **Rate limits.** When a provider answers with a rate limit (for example HTTP 429), Owl pauses that provider and resumes automatically after the reset time, or after a backoff of 15, 30 and 60 minutes when none is given. A 429 with no error code and no usage-limit message is treated as a temporary limit: the run retries a few times first (`OWL_PROVIDER_RATE_LIMIT_RETRY_MAX`, `OWL_PROVIDER_RATE_LIMIT_RETRY_DELAY_MS`; see `.env.example`), and the provider's raw error is recorded with the run. agy is also paused when its quota is used up or its login has expired.
 - **Core background work.** While Core itself runs integration verification, tests, pre-merge re-verification, a wait for the Git lane or a base merge, the Work detail page shows what Core is doing and for how long.
 - **Build after merge.** After a Work is merged, Owl runs the Project's post-merge command (the build). If a dependency file such as `package.json` or `pnpm-lock.yaml` changed, the install command runs first. If either fails, the Owner is notified. Both commands are per-Project settings.
 - **Fixer.** When verification fails or the Reviewer rejects a non-design Task twice in total (`after_review_rejections`, default 2), the Fixer role takes the next fix and keeps the Task until it completes. Set its model under the `fixer` role in Settings. See [docs/operations.md](docs/operations.md#fixer-escalation).
@@ -712,7 +712,7 @@ node apps/supervisor/dist/supervisor.js
 | `packages/shared` | `@owl/shared` | Shared types & contracts |
 | `packages/db` | `@owl/db` | SQLite database layer |
 | `packages/core` | `@owl/core` | Workflow engine & state management |
-| `packages/agent-runtime` | `@owl/agent-runtime` | AI role runner: prompt builders, response parsers, and CLI provider execution (Claude, Codex, OpenCode) |
+| `packages/agent-runtime` | `@owl/agent-runtime` | AI role runner: prompt builders, response parsers, and CLI provider execution (Claude, Codex, OpenCode, agy) |
 | `packages/connector-slack` | `@owl/connector-slack` | Slack connector |
 | `packages/connector-discord` | `@owl/connector-discord` | Discord connector |
 | `packages/plugin-sdk` | `@owl/plugin-sdk` | SDK for external plugins |
@@ -724,13 +724,50 @@ node apps/supervisor/dist/supervisor.js
 ## Provider Modes
 
 - **stub**: Hardcoded responses for development/testing (no AI calls and no provider CLI)
-- **real**: Spawns the selected `claude` or `codex` CLI subprocess for actual AI execution
+- **real**: Spawns the selected provider CLI (`claude`, `codex`, `agy`, and others) as a subprocess for actual AI execution
 
 Set `OWL_PROVIDER=stub` for deterministic offline use. For real mode, configure the
 selected `OWL_PROVIDER_ADAPTER`, model, and executable. Owl checks only the selected
 adapter at startup; provider CLIs are external dependencies and are never installed
 automatically. Existing per-role Claude/Codex settings remain supported when both
 executables are available.
+
+### agy (Antigravity CLI)
+
+agy can be chosen as the provider of a role (select "Antigravity (agy)" in **Settings**). To
+make it the default provider at startup, set `OWL_PROVIDER=real`,
+`OWL_PROVIDER_ADAPTER=agy-cli/v1`, `OWL_PROVIDER_ID=agy`, and `OWL_PROVIDER_MODEL`. agy has no
+default model.
+
+- **Executable.** Set `OWL_AGY_EXECUTABLE` to an absolute path. When unset, Owl uses `agy`
+  from `PATH`.
+- **Models.** The list is the output of `agy models` plus the models added in Settings. The
+  server reads `agy models` at startup. A model that the output does not list can be selected
+  and saved after you add it to **Model Lists** of `agy` under **Providers** in **Settings**.
+  An ID that agy does not accept fails at run time.
+- **Effort.** The effort level is part of the model ID, so Effort cannot be selected.
+- **Login and credentials.** Owl only launches the unmodified agy headlessly and does not read
+  agy's credentials. The Owner logs in with agy.
+- **Your own agy settings.** Your global agy settings and instruction files (`AGENTS.md`,
+  `GEMINI.md`, `settings.json`) also apply to Owl's Task runs.
+- **Guard check.** Every time Owl launches agy, it first runs one check turn, before the real
+  work, to confirm that Owl's guard holds. If the check does not pass, the run fails and the
+  reason is shown. The check adds one model call to every agy run. A run also fails when the
+  audit after the run finds that the hook came off during it.
+- **Remaining gaps.** The check cannot prevent two cases. If the hook is not loaded, the check
+  command (it only creates an empty file in Owl's temporary directory), or a tool called at the
+  same time, may run before Owl stops agy. If the hook comes off during a run, Owl detects it
+  afterwards, but that tool has already run.
+- **After updating agy.** Before using it, run the check test against the real agy:
+  `pnpm run test:prepare`, then
+  `OWL_AGY_SMOKE_MODEL=<model-id> node --test tests/agent/agy-harness.test.mjs`.
+- **Not available.** Owl's MCP tools (memory, owl-api, design-mock, dispatch) and the research
+  subagent cannot be used.
+- **Usage.** The first run resumed right after a Core restart is counted with more usage than
+  it used.
+
+For the settings that pause agy on a used-up quota or an expired login, see "Provider rate
+limits" in [docs/operations.md](docs/operations.md).
 
 ## Supported systems and data
 

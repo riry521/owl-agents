@@ -269,6 +269,7 @@ const PROVIDER_TO_ADAPTER: Record<string, string> = {
   codex: "codex",
   claude: "claude-cli/v1",
   opencode: "opencode-serve/v1",
+  agy: "agy-cli/v1",
 };
 
 function isCodexAdapterId(adapter: string | undefined): boolean {
@@ -297,7 +298,9 @@ function processSkillsFor(role: ProcessSkillsRole, context: unknown, adapter: st
     }
   });
   const source = processSkillsSourceOf(context);
-  return renderProcessSkills(role, { skills_dir: skillsDir, source, available_files: availableFiles }, harnessOfAdapter(adapter) ?? "claude");
+  const harness = harnessOfAdapter(adapter);
+  // agy gets the claude wording, as it did while its adapter mapped to no harness.
+  return renderProcessSkills(role, { skills_dir: skillsDir, source, available_files: availableFiles }, harness === null || harness === "agy" ? "claude" : harness);
 }
 
 /** The custom provider API key values the runner holds, so a provider error echoing one never reaches the owner. */
@@ -410,7 +413,7 @@ function formatFailureAsCoreResult(errorKey: string, response: ProviderResponse,
 }
 
 // The reason codes providerFailed() is called with in this package; anything else may carry provider output or secrets.
-const SAFE_PROVIDER_REASON = /^(?:provider_exit:(?:\d{1,3}|signal)|provider_reported_error|guard_token_unavailable|spawn_call_failed|child_process_error|stdin_close_failed|provider_output_too_large|provider_cancelled|provider_execute_failed)$/u;
+const SAFE_PROVIDER_REASON = /^(?:provider_exit:(?:\d{1,3}|signal)|provider_reported_error|guard_token_unavailable|spawn_call_failed|child_process_error|stdin_close_failed|provider_output_too_large|provider_cancelled|provider_execute_failed|agy_guard_probe_missing|agy_guard_gate_incomplete)$/u;
 
 function assertProviderCompleted(response: ProviderResponse): void {
   if (response.signal !== null || response.exit_code !== 0) {
@@ -816,7 +819,7 @@ export function createAgentRunner(options: AgentRunnerOptions): RuntimeAgentRunn
     !((rateLimitRetries.delete(invocationId), providerErrorAttempts.delete(invocationId)), sideEffectInvocations.delete(invocationId)) || result.outcome === "success" || result.failure_class === "rate_limited"
       ? result
       : { ...result, failure_class: "deterministic", retry_allowed: false, error_key: `side_effect_failure:${result.error_key ?? "unknown"}` };
-  /** Role-shaped callers get a thrown error: release the record and mark it as a failure after a side effect. */
+  /** Role-shaped callers get a thrown error: release the record and mark what Core must know to retry or explain it. */
   const guardLegacySideEffects = async <T>(invocationId: string, run: () => Promise<T>): Promise<T> => {
     rateLimitRetries.delete(invocationId);
     try {
@@ -835,6 +838,10 @@ export function createAgentRunner(options: AgentRunnerOptions): RuntimeAgentRunn
         Object.assign(error, { failure_class: "rate_limited", ...(classification.rate_limit !== undefined ? { rate_limit: classification.rate_limit } : {}) });
       } else if (sideEffectInvocations.delete(invocationId) && error instanceof Error) {
         Object.assign(error, { outcome: "failed_after_side_effect", failure_class: "deterministic", retry_allowed: false });
+      }
+      // The thrown error's own message names the executable and credentials, so Core cannot tell an oversized input from it.
+      if (error instanceof Error && classification?.error_key === "provider_failed:context_length_exceeded") {
+        Object.assign(error, { error_key: classification.error_key, failure_class: "deterministic", retry_allowed: false });
       }
       throw error;
     }
@@ -1142,8 +1149,8 @@ export function createAgentRunner(options: AgentRunnerOptions): RuntimeAgentRunn
         const researchSettings = role === "worker" ? parseResearchSubagentSettings(input.context.research_subagent) : null;
         // The prompt and the argv both follow researcher: the Worker is never told to use a role it was not given.
         const workerHarness = harnessOfAdapter(overrides.adapter ?? options.adapter) ?? "claude";
-        // opencode gets no researcher: neither its prompt nor its argv mention one.
-        const researcher = researchSettings && workerHarness !== "opencode" ? researchSubagentPromptRef(workerHarness) : null;
+        // opencode and agy get no researcher: neither their prompt nor their argv mention one.
+        const researcher = researchSettings && workerHarness !== "opencode" && workerHarness !== "agy" ? researchSubagentPromptRef(workerHarness) : null;
         const workerRequest = requestForProvider(
           role,
           invocationId,

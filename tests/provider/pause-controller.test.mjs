@@ -136,3 +136,17 @@ test("resumeNow probes immediately, clears the timer, and leaves probing, active
   assert.deepEqual(resumed, ["openai"]);
   assert.equal(events.length, 2);
 });
+
+test("an agy pause is recorded as agy and shown as Antigravity (agy)", async (t) => {
+  const temporary = await database(t);
+  const clock = fakeClock("2030-01-02T03:04:05.000Z");
+  const store = createProviderPauseStore(temporary.db, clock.now);
+  const events = [];
+  const controller = createProviderPauseController({ store, now: clock.now,
+    setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout,
+    emitEvent: async (event) => events.push(event), onResume: async () => {} });
+  t.after(() => controller.stop());
+  await controller.recordRateLimit({ provider: " AGY " });
+  assert.equal(store.list()[0].provider, "agy");
+  assert.equal(events[0].payload.provider_label, "Antigravity (agy)");
+});

@@ -746,6 +746,13 @@ Every line the server writes to `server.log` starts with an ISO 8601 time. At st
 
 When a provider answers with a rate limit (HTTP 429, overloaded, or a reported reset time), Core pauses that provider (`provider_pauses`). Tasks that need it wait in `ready` and start by themselves when the pause ends. The resume time is the reset time the provider reported, or an exponential backoff when none was reported; after the pause Core sends one probe run, and the pause clears when it succeeds. A 429 with no error code and no usage-limit message is a temporary limit: the run first retries in place (`OWL_PROVIDER_RATE_LIMIT_RETRY_MAX`, default 2, 0–10, 0 disables; `OWL_PROVIDER_RATE_LIMIT_RETRY_DELAY_MS`, default 15000, 0–600000; the n-th retry waits the delay × n; a role suffix such as `OWL_PROVIDER_RATE_LIMIT_RETRY_MAX_REVIEWER` takes precedence) and only then pauses the provider. The provider's raw error is recorded with the run. `GET /api/v1/providers/pauses` lists the pauses and `POST /api/v1/providers/pauses/{provider}/resume` (Owner only) lifts one early.
 
+agy (provider `agy`) is also paused when a failed run matches one of the Owner's patterns. `OWL_AGY_QUOTA_PATTERNS` (used-up quota) and `OWL_AGY_LOGIN_PATTERNS` (expired login) each take a JSON array of strings, matched as case-insensitive substrings; the quota patterns are checked first. The defaults are estimates, because agy's real messages have not been observed:
+
+- `OWL_AGY_QUOTA_PATTERNS`: `["quota","rate limit","resource_exhausted","exhausted","429","usage limit"]`
+- `OWL_AGY_LOGIN_PATTERNS`: `["login","log in","sign in","unauthenticated","not authenticated","credentials"]`
+
+A set value replaces the default; an unset or blank value keeps it, and `[]` matches nothing. A value that is not a JSON array of strings fails the agy run before agy starts, naming the variable. Only failed runs are matched, against the result's `error`, the last 4096 characters of stderr, and stdout lines that are not JSON; the model's response is never matched. A match takes precedence over built-in judgements such as `insufficient_quota`, but not over what Owl observed itself (a timeout, a cancel, too much output, a failure to start) or over a failed guard check. When the login has expired, log in to agy again and then resume the pause by hand (the resume endpoint above); an automatic probe before that fails again.
+
 ## Inviting the Owner to Slack channels
 
 **Settings → Integrations** invites the Owner (the saved Owner Slack user ID) to existing window channels with `POST /api/v1/settings/integrations/slack/invite-owner`. The Slack channel panel invites the Owner to one window's channel with `POST /api/v1/advisor/windows/{key}/channels/slack/invite-owner`.
@@ -774,7 +781,7 @@ runs left. The record has a `status` (`ready`, `tests_failing`, `no_tests`, `no_
 or `unresolved`) and `known_failures`: tests that already failed when the setup was confirmed. Later Core
 test runs treat those as pre-existing and do not fail a Task for them.
 
-**Defaults and skipped setup.** A new Project's test mode defaults to `per_file`. `test_setup` can carry `setup_cache` (`inputs` and `outputs`, checkout-relative paths); Core skips the setup command while the input files are unchanged and the output paths exist.
+**Defaults and skipped setup.** A new Project's test mode defaults to `per_file`. `test_setup` can carry `setup_cache` (`inputs` and `outputs`, checkout-relative paths); Core skips the setup command while the input files are unchanged and the output paths exist. The `test_setup` settings key `default_concurrency` (an integer of 1 or more; default null) sets how many test files Core runs at a time for every Project whose `test_run.concurrency` is null, including Projects that run by a saved setup record; when both are null, Core runs `max(1, floor(availableParallelism / 2))` at a time.
 
 **Whole mode.** When the Project's test mode is `whole`, Core does not run the whole suite for a Task. The Task's `policy:test` and `policy:required_tests` checks pass with a detail saying they were deferred to the Work verification, where the whole suite runs.
 

@@ -1,4 +1,5 @@
 import { CODEX_PROVIDER_BASE_URL_ENV, harnessOfAdapter, type PromptFingerprint, type PromptMode } from "@owl/shared";
+import { agyContextTokens } from "./agy-result";
 import { opencodeContextTokens } from "./opencode-result";
 import { extractProviderUsage, isRecord } from "./protocol";
 import { extractRoleOutputObject, splitRolePrompt } from "./role-contract";
@@ -107,6 +108,7 @@ function providerModelCalls(response: ProviderResponse, codex: boolean): number 
 function contextTokenCount(response: ProviderResponse): number | null {
   // opencode reports each model call as its own message, so the last one already holds the context size.
   if (harnessOfAdapter(response.adapter) === "opencode") return opencodeContextTokens(response.stdout);
+  if (harnessOfAdapter(response.adapter) === "agy") return agyContextTokens(response.stdout);
   const usage = extractProviderUsage(response);
   if (!usage) return null;
   const codex = response.adapter === "codex" || response.adapter.startsWith("codex");

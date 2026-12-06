@@ -11,7 +11,7 @@ import { DEFAULT_TEST_RUN_SETTINGS, runArgvOf, type TestRunSettings } from "@owl
 import { type TestDetectionRules } from "./test-detection-rules.js";
 import { markerReader, reportCheckCommands, resolveTestRun, testDetectionMarkerDigest, testDetectionRulesVersion, type TestRunResolution } from "./test-detection.js";
 import { explicitTestRunDigest, isLegacyWholeSetup, readStoredTestSetup, selectTestSetupInCheckout, testExecutables, testSetupDigests, type KnownFailure, type StoredTestSetup, type TestSetupSelection } from "./test-setup.js";
-import { testSetupSettings } from "./test-setup-settings.js";
+import { testSetupSettings, withDefaultConcurrency } from "./test-setup-settings.js";
 import type { TestSetupSettings } from "@owl/shared/test-setup-settings";
 import type { TestSetupService } from "./test-setup-service.js";
 import { execInstallQuery, gatedTestRunner } from "./test-setup-install-guard.js";
@@ -444,7 +444,8 @@ export class TestRunAssembler {
     const approved_installs = options.place === undefined
       ? (setup?.setup.outside_installs ?? []).filter((entry) => typeof entry.approved_at === "string" && entry.approved_at !== "").map((entry) => entry.argv)
       : approvedInstallArgvs(this.deps.db, options.place.work_id);
-    return { ...resolved, executables: testExecutables(setup?.setup ?? null, root, settings.default_executables), approved_installs, adopt_record: resolved.adopt_on_pass ? setup?.setup ?? null : null, known_failures: resolved.setup_match !== null || (resolved.source === "explicit" && setup?.match === "explicit") ? setup?.setup.known_failures ?? [] : [] };
+    const run = resolved.enabled ? { ...resolved, settings: withDefaultConcurrency(resolved.settings, settings) } : resolved;
+    return { ...run, executables: testExecutables(setup?.setup ?? null, root, settings.default_executables), approved_installs, adopt_record: resolved.adopt_on_pass ? setup?.setup ?? null : null, known_failures: resolved.setup_match !== null || (resolved.source === "explicit" && setup?.match === "explicit") ? setup?.setup.known_failures ?? [] : [] };
   }
 
   /**

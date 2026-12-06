@@ -120,6 +120,8 @@ export const LIBRARIAN_RULES = [
 export interface PageLibrarianOptions {
   readonly vault: {
     isAvailable(): boolean;
+    /** Sits out a short storage outage; without it the run does not wait. */
+    waitUntilAvailable?(): Promise<boolean>;
     activeDir(): string;
     withWrite<T>(fn: () => Promise<T>): Promise<T>;
   };
@@ -251,7 +253,7 @@ export class PageLibrarian {
     const total: { -readonly [K in keyof PageRunReport]: PageRunReport[K] } = {
       run_id: input.run_id, mode: input.mode, pages: [], applied: 0, rejected: [], warnings: [], remaining: 0, llm_calls: 0, input_tokens: 0,
     };
-    let before = this.options.vault.isAvailable() ? await this.measure() : null;
+    let before = await this.vaultAvailable() ? await this.measure() : null;
     for (let n = 1; ; n++) {
       const batch = await this.runBatch(input);
       for (const page of batch.pages) if (!total.pages.some((p) => p.path === page.path)) total.pages.push(page);
@@ -274,10 +276,20 @@ export class PageLibrarian {
     return total;
   }
 
+  private async vaultAvailable(): Promise<boolean> {
+    return await this.options.vault.waitUntilAvailable?.() ?? this.options.vault.isAvailable();
+  }
+
+  /** The vault folder for reads outside a write lease, after sitting out a short outage; throws when the storage stays away. */
+  private async root(): Promise<string> {
+    await this.options.vault.waitUntilAvailable?.();
+    return this.options.vault.activeDir();
+  }
+
   /** What is left to do, counted from the index and the active theme pages (owl:new marks left out of the sizes). */
   private async measure(): Promise<WorkLeft> {
     await this.options.index.refresh();
-    const root = this.options.vault.activeDir();
+    const root = await this.root();
     const pending = await this.scanPending();
     const left: { -readonly [K in keyof WorkLeft]: WorkLeft[K] } = { pending: pending.conversations.length + pending.clippings.length, new_lines: 0, over_sections: 0, excess_lines: 0, excess_tokens: 0 };
     for (const row of this.options.index.listPages({ types: ["theme"], status: ["active"] })) {
@@ -297,7 +309,7 @@ export class PageLibrarian {
     const report: { -readonly [K in keyof PageRunReport]: PageRunReport[K] } = {
       run_id: input.run_id, mode: input.mode, pages: [], applied: 0, rejected: [], warnings: [], remaining: 0, llm_calls: 0, input_tokens: 0,
     };
-    if (!this.options.vault.isAvailable()) return { ...report, skipped: "storage_unavailable" };
+    if (!(await this.vaultAvailable())) return { ...report, skipped: "storage_unavailable" };
     const ctx: RunContext = { originals: new Map(), created: new Set(), touched: new Set(), written: new Map() };
     // Conversation/clipping results are settled per item in `ctx`; theme and index writes use `rest`, so their failure never undoes settled items.
     const rest: RunContext = { originals: new Map(), created: new Set(), touched: new Set(), written: new Map() };
@@ -414,7 +426,7 @@ export class PageLibrarian {
    */
   private async buildRequest(input: PageRunInput, group: readonly PageRow[], candidates: ReadonlySet<string>, pending: PendingScan, cap = Number.POSITIVE_INFINITY): Promise<BuiltRequest> {
     const batch = this.options.batch?.() ?? { max_items: Number.POSITIVE_INFINITY, max_input_tokens: Number.POSITIVE_INFINITY };
-    const root = this.options.vault.activeDir();
+    const root = await this.root();
     const wanted = input.paths ? new Set(input.paths.map(normalizePath)) : null;
     const loaded = await Promise.all(group.map(async (row) => ({ row, text: await readText(join(root, row.path)) })));
     const usable = loaded.filter((entry): entry is { row: PageRow; text: string } => entry.text !== null);
@@ -510,7 +522,7 @@ export class PageLibrarian {
 
   /** What the librarian still has to read, with each file's modified time (`at`). */
   private async scanPending(): Promise<PendingScan> {
-    const root = this.options.vault.activeDir();
+    const root = await this.root();
     const conversations: Timed<LibrarianOpsRequest["conversations"][number]>[] = [];
     if (this.options.router) {
       for (const row of this.options.index.listPages({ types: ["conversation-log"], status: ["active"] })) {
@@ -547,8 +559,8 @@ export class PageLibrarian {
    */
   private async applyExtra(ops: readonly { op: unknown; index: number }[], rows: readonly PageRow[], inputs: { conversations: readonly { path: string }[]; clippings: readonly { path: string }[] }, ctx: RunContext): Promise<{ applied: number; rejected: RejectedOp[]; pages: string[] }> {
     const result = { applied: 0, rejected: [] as RejectedOp[], pages: [] as string[] };
-    const root = this.options.vault.activeDir();
     for (const { op, index } of ops) {
+      const root = await this.root();
       const o = op as Record<string, unknown>;
       const conversation = o.op === "take_conversation";
       const targetKey = conversation ? "conversation" : "clipping";
@@ -622,6 +634,7 @@ export class PageLibrarian {
               const now = await readText(join(root, page)).catch(this.nullUnlessMissing(`hash ${page} between routes`));
               if (now === null || bodySha256(now) !== hash) foreign.add(page);
             }
+            // The snapshot waits out an outage, so the router below does not meet it and defer the line.
             const before = await this.snapshotThemes(rows, ctx);
             const routed = await router.route({ kind: item.kind, text: item.text, theme: "", project_id: project, source: { work_number: null, work_id: null, actor: "librarian", label }, own_hashes: Object.fromEntries(ownHash) });
             // Judged by the router inside its write lease, so a writer that came after the check above and before this write is caught too.
@@ -664,7 +677,7 @@ export class PageLibrarian {
 
   /** The text of every theme page as it is now, to back up whatever the router changes. */
   private async snapshotThemes(rows: readonly PageRow[], ctx: RunContext): Promise<Map<string, string>> {
-    const root = this.options.vault.activeDir();
+    const root = await this.root();
     const out = new Map<string, string>();
     for (const path of new Set([...rows.map((r) => r.path), ...ctx.created])) { // pages created earlier in this run count too
       const text = await readText(join(root, path)).catch(this.nullUnlessMissing(`snapshot ${path} for the backup`));
@@ -687,7 +700,7 @@ export class PageLibrarian {
     // The router's own hash is preferred; reading the page here would also pick up a writer that came after the router.
     let hash = writtenHash;
     if (hash === undefined) {
-      const current = await readText(join(this.options.vault.activeDir(), rel)).catch(this.nullUnlessMissing(`hash ${rel} after writing`));
+      const current = await readText(join(await this.root(), rel)).catch(this.nullUnlessMissing(`hash ${rel} after writing`));
       if (current !== null) hash = bodySha256(current);
     }
     if (hash !== undefined) ctx.written.set(rel, hash);
@@ -820,7 +833,7 @@ export class PageLibrarian {
 
   /** Puts back what this run wrote: backed-up originals return, newly created files go. A file edited since this run wrote it is left alone. */
   private async restore(ctx: RunContext): Promise<void> {
-    const root = this.options.vault.activeDir();
+    const root = await this.root();
     const untouched = async (rel: string): Promise<boolean> => {
       const current = await readText(join(root, rel));
       const wrote = ctx.written.get(rel);

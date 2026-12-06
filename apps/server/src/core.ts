@@ -89,8 +89,8 @@ import {
   ownerLanguageFromLocale,
   type OwnerLanguage,
 } from "@owl/shared/owner-language";
-import { builtinProviderHarness, type ModelHarness, CODEX_PROVIDER_API_KEY_ENV, CODEX_PROVIDER_BASE_URL_ENV, OPENCODE_API_KEY_ENV_ENV, OPENCODE_BASE_URL_ENV, PROCESS_SKILLS_INSTALL_COMMANDS } from "@owl/shared";
-import { codexKnownModels, mergeOfficialModels, opencodeKnownModels } from "./model-catalog.js";
+import { AGY_EXECUTABLE_ENV, builtinProviderHarness, type ModelHarness, CODEX_PROVIDER_API_KEY_ENV,CODEX_PROVIDER_BASE_URL_ENV, OPENCODE_API_KEY_ENV_ENV, OPENCODE_BASE_URL_ENV, PROCESS_SKILLS_INSTALL_COMMANDS } from "@owl/shared";
+import { harnessKnownModels, mergeOfficialModels } from "./model-catalog.js";
 import { detectProviders, type BuiltinHarnessInfo, type BuiltinProviderInfo } from "./provider-detection.js";
 import { isRecord } from "@owl/shared/small-helpers";
 
@@ -107,6 +107,7 @@ const BUILTIN_HARNESSES: readonly BuiltinHarnessInfo[] = [
   { id: "claude", binaryName: "claude" },
   { id: "codex", binaryName: "codex" },
   { id: "opencode", binaryName: "opencode" },
+  { id: "agy", binaryName: "agy", executableEnv: AGY_EXECUTABLE_ENV },
 ];
 
 const BUILTIN_PROVIDER_PRESETS: readonly BuiltinProviderInfo[] = [
@@ -124,6 +125,11 @@ const BUILTIN_PROVIDER_PRESETS: readonly BuiltinProviderInfo[] = [
     id: "opencode",
     displayName: "opencode",
     harnessId: "opencode",
+  },
+  {
+    id: "agy",
+    displayName: "Antigravity (agy)",
+    harnessId: "agy",
   },
 ];
 
@@ -1952,8 +1958,7 @@ export async function createConfiguredCore(options: CreateCoreOptions): Promise<
         : []),
     }),
     getAdvisorSharedDir: () => appSettings.getAdvisorSharedDir() || advisorFolderDefaults(options.dataDir ?? resolveDataDir(owlRoot)).sharedDir,
-    knownModels: (harness: ModelHarness): ReadonlySet<string> | undefined =>
-      harness === "codex" ? codexKnownModels() : harness === "opencode" ? opencodeKnownModels() : undefined,
+    knownModels: harnessKnownModels(() => appSettings.getProviderModels()),
     getProviderHarness: (providerId: string): ModelHarness | undefined => {
       const builtin = builtinProviderHarness(providerId.trim().toLowerCase());
       if (builtin) return builtin;

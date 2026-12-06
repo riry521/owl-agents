@@ -48,6 +48,8 @@ export interface ProviderFailureCause {
    * could flip the string check to non-retryable.
    */
   readonly harness_transient?: boolean;
+  /** Owner が設定したパターンにハーネスの失敗の文が当たったという結果。組み込みの文字列判定より優先する */
+  readonly configured_failure?: "usage_limit" | "login_required";
   readonly stdout?: string;
   readonly stderr?: string;
   readonly error?: unknown;
@@ -76,6 +78,7 @@ interface ProviderErrorContext {
   readonly stderr?: string;
   readonly rateLimitInfo?: RateLimitInfo;
   readonly rateLimitTransient?: boolean;
+  readonly loginRequired?: boolean;
 }
 
 // shared の isRecord は配列を除く。ここは配列も object として受けるので別に持つ。
@@ -184,6 +187,7 @@ interface ProviderErrorText {
   rateLimit: (label: string, statusText: string, resetsAt: string | null) => string;
   rateLimitTransient: StatusLabelText;
   rateLimitTransientResend: string;
+  loginRequired: string;
   overloaded: LabelText;
   timeout: LabelText;
   idle: LabelText;
@@ -199,6 +203,9 @@ interface ProviderErrorText {
   unknownExit: string;
   other: (label: string, statusText: string, exitText: string) => string;
   configInvalid: (reason: string) => string;
+  agyGuardUnverified: (verdict: string) => string;
+  /** What to check, per guard verdict. */
+  agyGuardAdvice: Readonly<Record<string, string>>;
   providerUnknown: (reason: string) => string;
   reportInvalid: (reason: string) => string;
   planInvalid: (reason: string) => string;
@@ -219,6 +226,8 @@ const PROVIDER_ERROR_TEXT: Record<OwnerLanguage, ProviderErrorText> = {
       : label + "の利用上限に達しました" + statusText + "。" + formatResetTime(resetsAt, "ja") + "ごろ解除される見込みです。",
     rateLimitTransient: (label, statusText) => `${label}へのリクエストが一時的に制限されました${statusText}。`,
     rateLimitTransientResend: "少し待ってから、もう一度送ってください。",
+    // Only agy reports a login expiry, and a caller may pass no harness name, so the text names agy itself.
+    loginRequired: "agy にログインし直してから再開してください。",
     overloaded: (label) => label + "が混み合っています。しばらくして自動で再試行します。",
     timeout: (label) => `${label}の応答がタイムアウトしました。ネットワークとモデルの状態を確認し、必要ならタイムアウト設定を見直してください。`,
     idle: (label) => `${label}が長時間進捗を出さなかったため停止しました。ネットワークとProviderの状態を確認してください。長い無出力が想定される作業ではOWL_PROVIDER_IDLE_TIMEOUT_MSを見直してください。`,
@@ -234,6 +243,14 @@ const PROVIDER_ERROR_TEXT: Record<OwnerLanguage, ProviderErrorText> = {
     unknownExit: "原因不明の終了",
     other: (label, statusText, exitText) => `${label}が処理に失敗しました${statusText}（${exitText}）。Harnessの設定と認証を確認してください。`,
     configInvalid: (reason) => `Providerの設定が不正です（${reason}）。実行ファイル、モデル、環境変数、作業ディレクトリを確認してください。`,
+    agyGuardUnverified: (verdict) => `agy の実行で Owl のガード（フック）が効いていることを確認できなかったため、失敗として扱いました（agy_guard_unverified:${verdict}）。`,
+    agyGuardAdvice: {
+      not_loaded: "フックを通らずにツールが動きました。agy のフック設定と版を確認してください。",
+      cwd_mismatch: "agy が作業ディレクトリ以外でツールを動かしています。Owl の TMPDIR を、作業ディレクトリより後に並ぶ場所にしてください。",
+      env_missing: "フックに必要な環境変数が届いていません。agy がフックへ環境変数を渡す版かを確認してください。",
+      hook_gap: "実行の途中でフックが外れたため、結果は採用していません。作業ディレクトリの変更内容と、agy のフック設定と版を確認してください。",
+      guard_changed: "作業を渡す前にガードの設定ファイルが消えたか書き換わりました。一時ディレクトリを掃除する仕組みがないかを確認してください。",
+    },
     providerUnknown: (reason) => `Providerが見つかりません（${reason}）。Provider設定と利用可能なHarnessを確認してください。`,
     reportInvalid: (reason) => `Providerの応答がOwlのレポート契約に一致しません（${reason}）。Harnessの出力形式とバージョンを確認してください。`,
     planInvalid: (reason) => `Managerの応答がOwlの計画契約に一致しません（${reason}）。Manager用Harnessの出力形式を確認してください。`,
@@ -251,6 +268,7 @@ const PROVIDER_ERROR_TEXT: Record<OwnerLanguage, ProviderErrorText> = {
       : label + " hit its usage limit" + statusText + ". It should reset around " + formatResetTime(resetsAt, "en") + ".",
     rateLimitTransient: (label, statusText) => `${label} is temporarily limiting requests${statusText}.`,
     rateLimitTransientResend: "Wait a moment, then send the message again.",
+    loginRequired: "Log in to agy again, then resume.",
     overloaded: (label) => label + " is overloaded. Owl will retry shortly.",
     timeout: (label) => `${label} timed out. Check the network and the model status, and review the timeout settings if needed.`,
     idle: (label) => `${label} was stopped after producing no progress for too long. Check the network and the Provider status; for work that is expected to stay silent longer, review OWL_PROVIDER_IDLE_TIMEOUT_MS.`,
@@ -266,6 +284,14 @@ const PROVIDER_ERROR_TEXT: Record<OwnerLanguage, ProviderErrorText> = {
     unknownExit: "exited for an unknown reason",
     other: (label, statusText, exitText) => `${label} failed${statusText} (${exitText}). Check the Harness settings and authentication.`,
     configInvalid: (reason) => `The Provider settings are invalid (${reason}). Check the executable, model, environment variables, and working directory.`,
+    agyGuardUnverified: (verdict) => `The agy run is recorded as failed because Owl's guard hook could not be confirmed to hold (agy_guard_unverified:${verdict}).`,
+    agyGuardAdvice: {
+      not_loaded: "A tool ran without passing the hook. Check the agy hook settings and the agy version.",
+      cwd_mismatch: "agy runs its tools outside the working directory. Put Owl's TMPDIR where it sorts after the working directory.",
+      env_missing: "The hook did not receive the environment variables it needs. Check that this agy version passes them to hooks.",
+      hook_gap: "The hook came off during the run, so the result was discarded. Check the changes in the working directory, the agy hook settings, and the agy version.",
+      guard_changed: "The guard's settings file was removed or changed before the task was sent. Check for anything that cleans the temporary directory.",
+    },
     providerUnknown: (reason) => `The Provider was not found (${reason}). Check the Provider settings and the available Harnesses.`,
     reportInvalid: (reason) => `The Provider output does not match Owl's report contract (${reason}). Check the Harness output format and version.`,
     planInvalid: (reason) => `The Manager output does not match Owl's plan contract (${reason}). Check the output format of the Manager Harness.`,
@@ -303,6 +329,8 @@ export function formatProviderError(
   if (isContextOverflowFailure(text)) return t.contextOverflow(label);
   if (isArgumentSizeFailure(text)) return t.argumentSize(label);
   if (isConversationNotFound(text)) return t.conversationNotFound(label);
+  // Before the usage limit: a login expiry is paused the same way and so carries rateLimitInfo too.
+  if (context.loginRequired === true) return t.loginRequired;
   if (context.rateLimitInfo !== undefined) {
     return t.rateLimit(label, statusText, context.rateLimitInfo.resets_at);
   }
@@ -398,7 +426,7 @@ function providerErrorDetail(cause: ProviderFailureCause, verdict: FailureVerdic
 }
 
 /** Only the end of stderr is searched: the start is usually the harness banner and progress. */
-const CLASSIFIED_STDERR_CHARS = 4_096;
+export const CLASSIFIED_STDERR_CHARS = 4_096;
 
 interface FailureVerdict {
   readonly failure_class: AgentFailureClass;
@@ -410,6 +438,8 @@ const deterministic = (key: string): FailureVerdict => ({ failure_class: "determ
 const transient = (key: string): FailureVerdict => ({ failure_class: "transient", retry_allowed: true, key });
 const rateLimited = (): FailureVerdict => ({ failure_class: "rate_limited", retry_allowed: true, key: "rate_limited" });
 const rateLimitTransient = (): FailureVerdict => ({ failure_class: "transient", retry_allowed: true, key: "rate_limit_transient" });
+// rate_limited so that the existing Provider pause keeps the Task's counters and resumes it.
+const loginRequired = (): FailureVerdict => ({ failure_class: "rate_limited", retry_allowed: true, key: "login_required" });
 const USAGE_LIMIT_HARNESS_CODES: ReadonlySet<string> = new Set(["provider.rate-limit", "provider.quota"]);
 
 function exitDescriptor(cause: ProviderFailureCause): string {
@@ -447,6 +477,9 @@ function structuredVerdict(cause: ProviderFailureCause, resetReported: boolean):
   if (cause.kind === "cancelled") return deterministic("cancelled");
   if (cause.kind === "output_too_large") return deterministic("output_too_large");
   if (cause.kind === "spawn_error") return deterministic("spawn_error");
+  // 組み込みの判定を先にすると、Owner が設定したパターンが `insufficient_quota` の文に負けるため、この位置で見る。
+  if (cause.configured_failure === "usage_limit") return rateLimited();
+  if (cause.configured_failure === "login_required") return loginRequired();
   if (isInsufficientQuotaFailure([cause.harness_code ?? "", errorText(cause.error), cause.stderr ?? ""].join("\n"))) {
     return deterministic(exitDescriptor(cause));
   }
@@ -555,6 +588,7 @@ export function classifyProviderFailure(
       status: cause.harness_status ?? null,
       ...(rateLimit !== undefined ? { rateLimitInfo: rateLimit } : {}),
       ...(verdict.key === "rate_limit_transient" ? { rateLimitTransient: true } : {}),
+      ...(verdict.key === "login_required" ? { loginRequired: true } : {}),
     }, language),
     ...(detail !== null ? { detail_message: detail } : {}),
   };
@@ -627,6 +661,7 @@ export function providerFailureCause(error: unknown): ProviderFailureCause | nul
     ...(typeof cause.harness_status === "number" && Number.isInteger(cause.harness_status) ? { harness_status: cause.harness_status } : {}),
     ...(typeof cause.harness_code === "string" ? { harness_code: cause.harness_code } : {}),
     ...(typeof cause.harness_transient === "boolean" ? { harness_transient: cause.harness_transient } : {}),
+    ...(cause.configured_failure === "usage_limit" || cause.configured_failure === "login_required" ? { configured_failure: cause.configured_failure } : {}),
     ...(typeof cause.code === "string" ? { error_code: cause.code } : {}),
     ...(rateLimitEvidence !== undefined ? { rate_limit_evidence: rateLimitEvidence } : {}),
     ...(typeof cause.stdout === "string" ? { stdout: cause.stdout } : {}),
@@ -644,6 +679,8 @@ export function formatRuntimeError(error: unknown, fallback?: string, language: 
       return classifyProviderFailure("Provider", cause, language).message;
     }
     if (error.code === "provider_config_invalid") {
+      const [kind, verdict = ""] = error.reason.split(":");
+      if (kind === "agy_guard_unverified") return `${t.agyGuardUnverified(verdict)}${language === "en" ? " " : ""}${t.agyGuardAdvice[verdict] ?? ""}`;
       return t.configInvalid(error.reason);
     }
     if (error.code === "provider_unknown") {

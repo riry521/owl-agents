@@ -23,6 +23,11 @@ export function presetMatchesSettings(preset: Pick<ModelPreset, 'roles'>, roles:
   return true;
 }
 
+/** Whether a role card offers Effort: routers pick their own, and an agy model id already includes it. */
+export function roleTakesEffort(provider: string, harnessId: string | undefined): boolean {
+  return !/router/i.test(provider) && harnessId !== 'agy';
+}
+
 /** Maps a preset's roles to the PUT /settings/models payload shape. */
 export function presetToRoleInputs(preset: Pick<ModelPreset, 'roles'>): RoleModelSettingInput[] {
   return preset.roles.map(({ role, provider, model, effort }) => ({

@@ -289,6 +289,41 @@ test("billing quota exhaustion is not classified as a resettable limit", () => {
   assert.equal(failure.rate_limit, undefined);
 });
 
+test("an Owner-configured usage limit outranks the built-in insufficient_quota rule", () => {
+  const failure = runtime.classifyProviderFailure("agy-cli/v1", failed({ stderr: "insufficient_quota", configured_failure: "usage_limit" }), "en", now);
+  assert.equal(failure.failure_class, "rate_limited");
+  assert.equal(failure.error_key, "provider_failed:rate_limited");
+  assert.equal(failure.retry_allowed, true);
+  assert.deepEqual(failure.rate_limit, { resets_at: null, source: null });
+});
+
+test("a reset time in agy's output is read by the generic parsers", () => {
+  const failure = runtime.classifyProviderFailure("agy-cli/v1", failed({ stderr: "quota\nretry-after: 60", configured_failure: "usage_limit" }), "en", now);
+  assert.equal(failure.rate_limit.resets_at, "2026-09-27T00:01:00.000Z");
+});
+
+test("configured_failure does not override Owl's own timeout", () => {
+  const failure = runtime.classifyProviderFailure("agy-cli/v1", failed({ kind: "timeout", configured_failure: "usage_limit" }), "en", now);
+  assert.equal(failure.failure_class, "transient");
+  assert.equal(failure.rate_limit, undefined);
+});
+
+test("opencode provider.quota with insufficient_quota stays deterministic", () => {
+  const failure = runtime.classifyProviderFailure("opencode-serve/v1", failed({ harness_code: "provider.quota", stderr: "insufficient_quota" }), "en", now);
+  assert.equal(failure.failure_class, "deterministic");
+  assert.equal(failure.rate_limit, undefined);
+});
+
+test("a configured login expiry pauses with login_required and asks the Owner to log in again", () => {
+  const cause = failed({ stderr: "unauthenticated", configured_failure: "login_required" });
+  const failure = runtime.classifyProviderFailure("agy-cli/v1", cause, "en", now);
+  assert.equal(failure.failure_class, "rate_limited");
+  assert.equal(failure.error_key, "provider_failed:login_required");
+  assert.equal(failure.retry_allowed, true);
+  assert.match(failure.message, /Log in to agy again, then resume/u);
+  assert.match(runtime.classifyProviderFailure("agy-cli/v1", cause, "ja", now).message, /agy にログインし直してから再開してください/u);
+});
+
 test("overloaded responses, HTTP 529 and network failures remain transient", () => {
   for (const cause of [
     failed({ stderr: "Overloaded (rate limit)" }),

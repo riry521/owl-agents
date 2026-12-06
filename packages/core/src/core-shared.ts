@@ -248,6 +248,15 @@ export const INITIAL_PLAN_MAX_ATTEMPTS = 3;
 export const INITIAL_PLAN_RETRY_DELAY_MS = 5_000;
 /** Default size cap (JSON characters) of the report digests alone, not of the whole final check input; dispatcher.final_reports_max_chars overrides it. */
 export const FINAL_REPORTS_MAX_CHARS = 120_000;
+/** Length of the work_done gist a final check report digest keeps when even one-character texts are over final_reports_max_chars. */
+export const FINAL_WORK_DONE_GIST_CHARS = 80;
+/**
+ * Default size cap (characters) of a whole final check or replan Manager
+ * prompt; dispatcher.manager_prompt_max_chars overrides it. Japanese text is
+ * about one token per character, so this leaves room in a 200k token window
+ * for the CLI's own system prompt and the answer.
+ */
+export const MANAGER_PROMPT_MAX_CHARS = 140_000;
 /** Final Manager check: 1 attempt plus 1 retry for transient/retryable failures. */
 export const FINAL_MANAGER_MAX_ATTEMPTS = 2;
 
@@ -265,10 +274,11 @@ export function sideEffectFailureFields(errorKey: unknown): JsonObject {
 
 /**
  * Turn an error thrown by a Final Manager attempt into a failed result.
- * A malformed answer is retried like on the Core-shaped runner path; a
- * provider failure arrives here without agent-runtime's classification, so
- * it is treated as transient (one bounded retry). Anything else (setup,
- * Core validation) is deterministic.
+ * A malformed answer is retried like on the Core-shaped runner path. A
+ * provider failure that agent-runtime marked deterministic (after a side
+ * effect, or an input over the context limit) is not retried; an unmarked one
+ * is treated as transient (one bounded retry). Anything else (setup, Core
+ * validation) is deterministic.
  */
 export interface FinalManagerOutcome {
   readonly verdict: FinalManagerVerdict;
@@ -283,8 +293,9 @@ export function finalManagerErrorResult(error: unknown, language: OwnerLanguage)
   const contract = code !== null && AGENT_CONTRACT_ERROR_CODES.has(code);
   // agent-runtime marks an error thrown after an external side effect; it must never be retried.
   const afterSideEffect = isRecord(error) && error.outcome === "failed_after_side_effect";
-  const transient = code === "provider_failed" && !afterSideEffect;
-  const baseKey = code === null ? "final_manager_error" : reason === null ? code : `${code}:${reason}`;
+  const transient = code === "provider_failed" && !afterSideEffect && !(isRecord(error) && error.failure_class === "deterministic");
+  const markedKey = isRecord(error) && typeof error.error_key === "string" ? error.error_key : null;
+  const baseKey = markedKey ?? (code === null ? "final_manager_error" : reason === null ? code : `${code}:${reason}`);
   return {
     outcome: "failed",
     report_valid: false,

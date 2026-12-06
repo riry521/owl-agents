@@ -82,7 +82,7 @@ export interface AdvisorRuntimeConfig {
   /** Memory catalog for each turn (design §6): the first call of a session is the start catalog, later calls only the new items. */
   readonly memoryInjector?: Pick<IndexInjector, "compose" | "resetSession">;
   readonly isProviderPaused?: (provider: string) => boolean;
-  readonly onProviderRateLimited?: (provider: string, rateLimit: RateLimitInfo) => Promise<{ readonly resume_at: string | null }>;
+  readonly onProviderRateLimited?: (provider: string, rateLimit: RateLimitInfo, errorKey?: string) => Promise<{ readonly resume_at: string | null }>;
   readonly onProviderSucceeded?: (provider: string, runStartedAt: string) => Promise<void>;
   /** Advisor WebFetch / WebSearch results; recording failures never affect the turn. */
   readonly onWebResearch?: (
@@ -1002,7 +1002,7 @@ export class AdvisorSessionRuntime {
     return {
       ...session,
       status: "running",
-      pid: driver.pid,
+      pid: driver.pid || null,
       provider_id: settings.providerId,
       harness_id: settings.harnessId,
       model: settings.model,
@@ -1952,7 +1952,7 @@ export class AdvisorSessionRuntime {
 
     let nextAttemptAt: string | null = null;
     try {
-      const pause = await this.config.onProviderRateLimited?.(this.advisorProviderId(sessionId), rateLimit);
+      const pause = await this.config.onProviderRateLimited?.(this.advisorProviderId(sessionId), rateLimit, providerError?.error_key);
       nextAttemptAt = pause?.resume_at ?? null;
     } catch (error) {
       console.error(`[owl-core] Could not record the Advisor Provider rate limit for turn ${turnRow.id}`, error);

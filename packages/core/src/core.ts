@@ -873,6 +873,7 @@ private readonly finalReportRuns = new Set<Promise<unknown>>();
     this.workspaceLayout = options.workspacesRoot === undefined ? WorkspaceLayout.underOwlRoot(this.owlRoot) : new WorkspaceLayout(options.workspacesRoot);
     this.git = options.git ?? new GitWorktreeGateway(options.db, this.owlRoot, undefined, this.dataDir, this.workspaceLayout);
     this.knowledgeLocation = new KnowledgeLocation({
+      ...options.knowledgeStorageMonitor,
       owlRoot: this.owlRoot,
       dataDir: this.dataDir,
       persistence: options.knowledgeStorage,
@@ -978,6 +979,7 @@ private readonly finalReportRuns = new Set<Promise<unknown>>();
       now: options.now ? () => new Date(options.now!()) : undefined,
       storage: {
         isAvailable: () => this.knowledgeLocation.isAvailable(),
+        waitUntilAvailable: () => this.knowledgeLocation.waitUntilAvailable(),
         activeDir: () => this.knowledgeLocation.activeDir(),
         withRead: (operation) => this.knowledgeLocation.withRead(operation),
         withWrite: (operation) => this.knowledgeLocation.withWrite(operation),
@@ -1049,11 +1051,11 @@ private readonly finalReportRuns = new Set<Promise<unknown>>();
         getAdvisorSettings: (projectId) => this.getAdvisorSettingsSnapshot(projectId),
         memoryInjector: this.memoryInjector,
         isProviderPaused: (provider) => this.providerPauseController.isPaused(provider),
-        onProviderRateLimited: (provider, rateLimit) => this.providerPauseController.recordRateLimit({
+        onProviderRateLimited: (provider, rateLimit, errorKey) => this.providerPauseController.recordRateLimit({
           provider,
           resets_at: rateLimit.resets_at,
           role: "advisor",
-          last_error_key: "rate_limited",
+          last_error_key: errorKey ?? "rate_limited",
         }),
         onProviderSucceeded: async (provider, runStartedAt) => {
           await this.providerPauseController.noteProviderSucceeded(provider, runStartedAt);
@@ -1146,7 +1148,10 @@ private readonly finalReportRuns = new Set<Promise<unknown>>();
         const runs: unknown[] = [];
         const entries: CurationNoticeEntry[] = [];
         for (const kind of ["librarian", "skill_curation", "rule_curation"] as const) {
-          if (kind === "librarian" && !this.knowledgeLocation.isAvailable()) {
+          const available = await this.knowledgeLocation.waitUntilAvailable();
+          // stop() releases the wait; no curation may start after it. Why not `!this.started`: a Core that was never started still runs on request.
+          if (this.knowledgeLocation.haveWaitsEnded()) return runs;
+          if (kind === "librarian" && !available) {
             console.warn("[owl-core] Skipping the scheduled Librarian run: the knowledge storage is unavailable");
             continue;
           }
@@ -2310,8 +2315,9 @@ private readonly finalReportRuns = new Set<Promise<unknown>>();
     return new PageLibrarian({
       vault: {
         isAvailable: () => this.knowledgeLocation.isAvailable(),
+        waitUntilAvailable: () => this.knowledgeLocation.waitUntilAvailable(),
         activeDir: () => this.knowledgeLocation.activeDir(),
-        withWrite: (fn) => this.knowledgeLocation.withWrite(fn),
+        withWrite: (fn) => this.knowledgeLocation.withWrite(fn, { waitOutOutage: true }),
       },
       dataDir: this.dataDir,
       index: {
@@ -2803,6 +2809,8 @@ private readonly finalReportRuns = new Set<Promise<unknown>>();
       await step("ruleStore.stopWatching", () => this.ruleStore.stopWatching());
       this.terminateOwnedProcessesImmediately();
     }
+    // Why before the steps below: index scans and curations waiting out a storage outage would hold them up until the deadline.
+    this.knowledgeLocation.endWaits();
     await step("childRuns.stop", () => this.childRuns.stop());
     if (!wasStarted) {
       await step("worktreeReconciles", () => Promise.allSettled([...this.worktreeReconciles]));
@@ -2903,7 +2911,11 @@ private readonly finalReportRuns = new Set<Promise<unknown>>();
     return buildTokenUsageReport(this.db, {
       ...input,
       now: new Date(this.options.now?.() ?? utcNow()),
-      harnessOf: (provider) => this.options.getProviderHarness?.(provider) ?? builtinProviderHarness(provider) ?? undefined,
+      harnessOf: (provider) => {
+        const harness = this.options.getProviderHarness?.(provider) ?? builtinProviderHarness(provider);
+        // The report cannot read agy usage records yet, so agy stays in "other".
+        return harness === null || harness === "agy" ? undefined : harness;
+      },
     });
   }
 
@@ -7061,7 +7073,18 @@ private readonly finalReportRuns = new Set<Promise<unknown>>();
 
   /** The settings snapshot AdvisorSessionRuntime uses to (re)start an Advisor ProviderSession. */
   private getAdvisorSettingsSnapshot(projectId: string | null = null): AdvisorSettingsSnapshot {
-    const setting = resolveRoleModel(this.db, "advisor", { anyRoleDefault: true });
+    const setting = resolveRoleModel(this.db, "advisor", {
+      anyRoleDefault: true,
+      onMissingModel: (provider) => {
+        // A harness with a default model keeps the generic settings error.
+        if (Object.hasOwn(DEFAULT_HARNESS_MODELS, this.advisorHarness(provider))) return;
+        const detail = "A model is required: this harness has no default model.";
+        throw validationError(`Advisor provider '${provider}' is not fully configured: ${detail}`, {
+          role: "advisor",
+          provider,
+        }, { code: "core.advisor_provider_unconfigured", values: { field: "provider", provider, detail } });
+      },
+    });
     const provider = setting?.provider ?? "anthropic";
     const harnessId = this.advisorHarness(provider);
     let connectionEnv: Readonly<Record<string, string>> = {};
@@ -7083,7 +7106,7 @@ private readonly finalReportRuns = new Set<Promise<unknown>>();
     };
   }
 
-  private advisorHarness(provider: string): "claude" | "codex" | "opencode" {
+  private advisorHarness(provider: string): ModelHarness {
     const normalizedProvider = provider.trim().toLowerCase();
     const harness = this.options.getProviderHarness?.(provider)
       ?? builtinProviderHarness(normalizedProvider);
@@ -7091,13 +7114,13 @@ private readonly finalReportRuns = new Set<Promise<unknown>>();
       throw validationError(`Advisor provider '${provider}' is not mapped to a supported harness. Configure the provider harness before starting the Advisor.`, {
         role: "advisor",
         provider,
-        supported_harnesses: ["claude", "codex", "opencode"],
+        supported_harnesses: ["claude", "codex", "opencode", "agy"],
       }, { code: "core.advisor_provider_unmapped", values: { field: "provider", provider } });
     }
     return harness;
   }
 
-  private buildAdvisorSystemPrompt(harness: "claude" | "codex" | "opencode", projectId: string | null = null): string {
+  private buildAdvisorSystemPrompt(harness: ModelHarness, projectId: string | null = null): string {
     const language = ownerLanguage(this.db);
     const exampleSummary = language === "en"
       ? "Request: Correct the requested label.\\n\\nAcceptance:\\n- The label reads as requested."
@@ -7211,7 +7234,7 @@ private readonly finalReportRuns = new Set<Promise<unknown>>();
     return memo.resolved.result.kind === "resolved" ? memo.resolved.result.destination.provider : "web";
   }
 
-  private advisorProcessSkillsLines(harness: "claude" | "codex" | "opencode"): string[] {
+  private advisorProcessSkillsLines(harness: ModelHarness): string[] {
     const pack = this.processSkillsPack;
     if (!pack) return [];
     const brainstormingFile = join(pack.skills_dir, "brainstorming", "SKILL.md");
@@ -7224,9 +7247,9 @@ private readonly finalReportRuns = new Set<Promise<unknown>>();
     const lines = [
       `For requests that need clarifying (requests you may not issue in the same turn), read and follow ${brainstormingFile}, with these limits: treat this conversation as the design dialogue, skip the visual companion, the spec file, the spec review, and writing-plans, and treat create_work carrying the agreed design as the terminal state.`,
     ];
-    // No tools reference exists for opencode (design 3.2), so its prompt omits this line.
-    const toolsSuffix = harness === "claude" ? "claude-code-tools.md" : "codex-tools.md";
-    const toolsFile = harness === "opencode" ? undefined : PROCESS_SKILLS_PROMPT_FILES.find((path) => path.endsWith(toolsSuffix));
+    // No tools reference exists for opencode or agy, so their prompts omit this line.
+    const toolsSuffix = harness === "claude" ? "claude-code-tools.md" : harness === "codex" ? "codex-tools.md" : undefined;
+    const toolsFile = toolsSuffix === undefined ? undefined : PROCESS_SKILLS_PROMPT_FILES.find((path) => path.endsWith(toolsSuffix));
     if (toolsFile) {
       try {
         if (statSync(join(pack.skills_dir, toolsFile)).isFile()) {

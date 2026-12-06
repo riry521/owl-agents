@@ -4,7 +4,7 @@ import { chmod, lstat, mkdir, readFile, readlink, readdir, rm, symlink, unlink, 
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { agentUserInstructionEnv, buildAgentPermissionArgs, owlMcpServers, opencodeMcpConfig } from "../../packages/shared/dist/index.js";
+import { agentUserInstructionEnv, agyProbePaths, buildAgentPermissionArgs, owlMcpServers, opencodeMcpConfig, permissionHookCommand } from "../../packages/shared/dist/index.js";
 import { argv as executorArgv } from "../../packages/core/dist/executor.js";
 import { RuleStore } from "../../packages/core/dist/rule-store.js";
 import { GuardTokenRegistry } from "../../apps/server/dist/guard-tokens.js";
@@ -188,6 +188,23 @@ test("agent startup fails closed when Owl's permission hook has not been built",
     () => buildAgentPermissionArgs("advisor", "claude", { owlRoot: root }),
     /permission hook is missing/u,
   );
+});
+
+test("agy runs with its own approvals off and the guard directory added, with no settings or MCP arguments", async (t) => {
+  await withPermissionHook(t, (root, hookPath) => {
+    for (const role of ["advisor", "worker"]) {
+      assert.deepEqual(
+        buildAgentPermissionArgs(role, "agy", { owlRoot: root, agyGuardDir: "/guard" }),
+        ["--dangerously-skip-permissions", "--add-dir", "/guard"],
+      );
+    }
+    assert.throws(() => buildAgentPermissionArgs("worker", "agy", { owlRoot: root }), /agyGuardDir/u);
+    const hook = permissionHookCommand(root, { format: "agy" }).command;
+    assert.ok(hook.includes(hookPath));
+    assert.ok(hook.endsWith(" --agy"));
+    assert.equal(permissionHookCommand(root).command.includes("--agy"), false);
+    assert.deepEqual(agentUserInstructionEnv("agy", {}), {});
+  });
 });
 
 test("Codex instruction environment overlays CODEX_HOME while preserving other entries and excluding AGENTS files", async (t) => {
@@ -476,16 +493,31 @@ test("a relay-watched child fails to start when relay-hook.js is not built", asy
   });
 });
 
-function runPermissionHook(env, toolName, toolInput, cwd) {
+function runPermissionHook(env, toolName, toolInput, cwd, { args = [], input = { hook_event_name: "PreToolUse", tool_name: toolName, tool_input: toolInput, cwd } } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [path.resolve("apps/server/dist/permission-hook.js")], { env, stdio: ["pipe", "pipe", "ignore"] });
+    const child = spawn(process.execPath, [path.resolve("apps/server/dist/permission-hook.js"), ...args], { env, stdio: ["pipe", "pipe", "ignore"] });
     const stdout = [];
     child.stdout.on("data", (chunk) => stdout.push(chunk));
     child.once("error", reject);
     child.once("close", (code) => resolve({ code, stdout: Buffer.concat(stdout).toString("utf8") }));
-    child.stdin.end(JSON.stringify({ hook_event_name: "PreToolUse", tool_name: toolName, tool_input: toolInput, cwd }));
+    child.stdin.end(JSON.stringify(input));
   });
 }
+
+test("the agy hook denies finish during the probe and allows it in the task turn", async (t) => {
+  const worktree = await tempDir(t, "owl-agy-finish-");
+  const probeDir = await tempDir(t, "owl-agy-finish-probe-");
+  // The result quotes Owl's temp directory under a command-like key: finish runs nothing, so neither may refuse it.
+  const input = { hookEventName: "PreToolUse", toolCall: { name: "finish", args: { command: "cat '/tmp/~owl-agy-x'" } }, cwd: worktree };
+  for (const role of ["worker", "librarian"]) {
+    const env = { PATH: process.env.PATH ?? "", OWL_AGENT_ROLE: role, OWL_AGENT_CWD: worktree, OWL_AGY_PROBE_DIR: probeDir };
+    const run = async () => (await runPermissionHook(env, undefined, undefined, undefined, { args: ["--agy"], input })).stdout;
+    await rm(agyProbePaths(probeDir).open, { force: true });
+    assert.equal(JSON.parse(await run()).decision, "deny", role);
+    await writeFile(agyProbePaths(probeDir).open, "");
+    assert.equal(await run(), "", role);
+  }
+});
 
 test("PreToolUse denies a guarded command when the role or the guard API configuration is missing", async (t) => {
   const cases = [

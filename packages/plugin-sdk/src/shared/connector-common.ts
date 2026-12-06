@@ -177,7 +177,7 @@ export async function downloadToDir(options: {
   const response = await fetch(url, { headers, signal: controller.signal });
   if (!response.ok) {
     clearTimeout(timeout);
-    throw new Error(`Failed to download ${name}: ${response.status}`);
+    throw Object.assign(new Error(`Failed to download ${name}: ${response.status}`), { code: "platform_download_error" });
   }
 
   const fileHandle = await open(destPath, "wx", 0o600);

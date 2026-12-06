@@ -7,6 +7,7 @@ import {
   validateRoleOutput,
   type RoleSchema,
 } from "./role-contract";
+import { fitManagerPrompt } from "./manager-input-fit";
 import { CRITERION_ORIGIN_QUOTE_MAX, DEFAULT_OWNER_LANGUAGE, finalizeOutputSchema, MANAGER_FINALIZE_OUTPUT_SCHEMA, MANAGER_FINALIZE_PAGES_OUTPUT_SCHEMA, MANAGER_PLAN_OUTPUT_SCHEMA, MANAGER_REPLAN_OUTPUT_SCHEMA, renderAcceptanceCriteria, validateAcceptanceCriteria, type AcceptanceCriterion, type OwnerLanguage, type TaskNecessity, type UiChange } from "@owl/shared";
 import type { PlanWaitFor } from "@owl/shared/prerequisite";
 import {
@@ -153,6 +154,7 @@ const MODE_INSTRUCTIONS: Readonly<Record<"plan" | "replan", readonly string[]>> 
   ],
   replan: [
     "This is a REPLAN. \"tasks\" lists the root failed Tasks (may be empty). context.current_plan lists every Task in the Work with id, manager_task_id, status, depends_on, required_sections / required_tests (only when stored) and failed_by_dependency (true = it failed only because a dependency failed; do not retry or replace it, it resumes on its own).",
+    "When context.input_file is set, the input was too long to include: tasks is empty here and the file at context.input_file holds the whole Manager input as JSON (the failed Tasks with their full acceptance criteria, current_plan and the rest); read it before planning.",
     [
       "Replan protocol:",
       "- To retry a failed Task, include it with its existing id and replaces: [] (you may revise title, acceptance_criteria, context, type, review, assigned_designer, required_sections and required_tests; restate the last two, [] clears them). Its depends_on replaces the Task's current dependencies: copy them from current_plan to keep them, or change them (existing Task ids or ids of new Tasks in this replan; not itself and not a cancelled Task).",
@@ -230,11 +232,13 @@ const PAGES_THEME_INSTRUCTION = "For fact/decision/pitfall lessons set theme to 
 const SKILL_PROPOSAL_INSTRUCTION = "Propose a skill only when a multi-step procedure can be reused, a reusable fix came from an error or dead end, Owner or Reviewer feedback shows a lasting approach, or an existing skill has a mistake or gap. Leave skill_proposals empty otherwise.";
 
 function buildFinalizeManagerPrompt(request: ManagerPlanRequest, language: OwnerLanguage, processSkills: readonly string[] | null): string {
-  return renderRolePrompt({
+  return fitManagerPrompt("finalize", managerPromptInput({ ...request, mode: "finalize" }), (input, compactInputs) => renderRolePrompt({
     role: "You are the Owl Manager performing the final review of a Work.",
     instructions: [
       "Every Task for this Work has already finished running. The input below gives the Work, its Tasks, and a digest of each completed Task's final report.",
       "reports[] holds one digest per completed Task: task_id (links it to a Task in tasks), status, verification_status, acceptance (criterion_id, status, evidence), work_done, changed_files, remaining_issues and report_path. Judge from the digests; open the file at report_path (the full Worker report as JSON) only for a Task whose digest is not enough to decide.",
+      "When the input was shortened to fit its limit, a report may carry its Task's title and status and give report_file, a file in context.report_dir, instead of report_path; context.passed_tasks, when present, maps the task_id of each completed Task whose verification and every acceptance criterion passed to its report file, work_done and criterion ids, and the ref of each such criterion is task:<task_id>:<criterion_id>.",
+      "When context.input_file is set, the input was too long even so: tasks and reports are empty here, the file at context.input_file holds the whole Manager input as JSON (every Task, report digest and criterion), context.criteria_index still lists every criterion ref, and context.unmet_criteria gives the ref, status and requirement of each Task criterion that did not pass; read that file before judging.",
       "reports[].task_id links each report to a Task in tasks. Tasks with status cancelled were replaced by a replan or cancelled by the Owner and have no report; do not count their absence as missing work.",
       "Read the reports and judge whether the Work's goal was achieved by the completed Tasks.",
       "When context.work_review is set, judge the criteria its findings touch with those gaps in mind.",
@@ -256,8 +260,9 @@ function buildFinalizeManagerPrompt(request: ManagerPlanRequest, language: Owner
     output: managerOutputSchema(request),
     outputRules: ["Set verdict complete exactly when no missing item is about a required condition (every missing item has a criterion_ref whose requirement is goal, or missing is []).", "Every criterion_ref is a ref from context.criteria_index or null.", "Every item_id in unaddressed_backlog_items is an id from context.backlog_items."],
     language,
-    inputs: [{ name: "Manager input", value: managerPromptInput({ ...request, mode: "finalize" }) }],
-  });
+    inputs: [{ name: "Manager input", value: input }],
+    compactInputs,
+  }), request.context?.prompt_max_chars, request.context?.prompt_input_dir);
 }
 
 export function buildManagerPrompt(
@@ -269,15 +274,16 @@ export function buildManagerPrompt(
   if (mode === "finalize") {
     return buildFinalizeManagerPrompt(request, language, processSkills);
   }
-  return renderRolePrompt({
+  return fitManagerPrompt(mode, managerPromptInput({ ...request, mode }), (input, compactInputs) => renderRolePrompt({
     role: "You are the Owl Manager.",
     instructions: [...MODE_INSTRUCTIONS[mode], TEST_PLACEMENT_GUIDANCE, SMALL_TASK_BATCHING_GUIDANCE, ACCEPTANCE_GUIDANCE, ORIGIN_GUIDANCE, REQUIREMENT_GUIDANCE, NECESSITY_GUIDANCE, ...DESIGN_TASK_GUIDANCE, SKILL_CONTEXT_INSTRUCTION, KNOWLEDGE_CONTEXT_INSTRUCTION, ADVISOR_BACKLOG_INSTRUCTION, SKILL_USAGE_INSTRUCTION],
     processSkills,
     output: managerOutputSchema({ mode }),
     outputRules: [],
     language,
-    inputs: [{ name: "Manager input", value: managerPromptInput({ ...request, mode }) }],
-  });
+    inputs: [{ name: "Manager input", value: input }],
+    compactInputs,
+  }), request.context?.prompt_max_chars, request.context?.prompt_input_dir);
 }
 
 /** The schema accepts whitespace-only text; a Task necessity with a blank field is a format error. */

@@ -1,4 +1,5 @@
 import { CRITERION_REQUIREMENTS, cliTokenUsage, harnessOfAdapter, isNonBlankReason, UNVERIFIABLE_STATUS } from "@owl/shared";
+import { agyFailureDetail, agyTokenUsage, unwrapAgyResult } from "./agy-result";
 import { codexErrorInfoOf, type CodexErrorInfo } from "./codex-error-info";
 import { providerFailed, reportInvalid } from "./errors";
 import { opencodeFailureDetail, opencodeTokenUsage, parseOpencodeResult, unwrapOpencodeResult } from "./opencode-result";
@@ -456,6 +457,8 @@ export interface HarnessFailureDetail {
   readonly harness_transient?: boolean;
   readonly error?: string;
   readonly rate_limit_evidence?: readonly RateLimitResetInput[];
+  /** See ProviderFailureCause. */
+  readonly configured_failure?: "usage_limit" | "login_required";
 }
 
 function claudeWrapperFailure(wrapper: Record<string, unknown>): HarnessFailureDetail | null {
@@ -493,6 +496,7 @@ export function harnessFailureDetail(adapter: string, rawStdout: string): Harnes
     const error = parseOpencodeResult(rawStdout)?.error;
     return error ? opencodeFailureDetail(error) : null;
   }
+  if (harnessOfAdapter(adapter) === "agy") return agyFailureDetail(rawStdout);
   if (adapter === "codex" || adapter.startsWith("codex")) {
     const message = codexFailureMessage(rawStdout);
     const evidence = codexRateLimitEvidence(rawStdout);
@@ -591,7 +595,7 @@ function codexFailureMessage(rawStdout: string): string | null {
  * `turn.failed`, or an error with no final agent message, fails the run; the
  * collected error messages are attached to the failure cause.
  */
-/** Unwrap a finished provider-json run by adapter; opencode output is never read as Claude's. */
+/** Unwrap a finished provider-json run by adapter; opencode and agy output is never read as Claude's. */
 export function unwrapCliResult(adapter: string, rawStdout: string): string {
   const harness = harnessOfAdapter(adapter);
   if (harness === "opencode") {
@@ -599,6 +603,7 @@ export function unwrapCliResult(adapter: string, rawStdout: string): string {
     if (text === null) throw reportInvalid("opencode_result_missing");
     return text;
   }
+  if (harness === "agy") return unwrapAgyResult(rawStdout);
   return harness === "codex" ? unwrapCodexCliResult(rawStdout) : unwrapClaudeCliResult(rawStdout);
 }
 
@@ -675,6 +680,7 @@ export function unwrapCodexCliResult(rawStdout: string): string {
 export function extractProviderUsage(response: { readonly adapter: string; readonly stdout: string; readonly format?: string }): TokenUsage | null {
   if ((response.format ?? "provider-json") !== "provider-json") return null;
   if (harnessOfAdapter(response.adapter) === "opencode") return opencodeTokenUsage(response.stdout);
+  if (harnessOfAdapter(response.adapter) === "agy") return agyTokenUsage(response.stdout);
   const codex = response.adapter === "codex" || response.adapter.startsWith("codex");
   return cliTokenUsage(codex ? "codex" : "claude", response.stdout);
 }
@@ -759,7 +765,8 @@ export function normalizeProviderOutput(
  * empty or non-JSON stdout, Codex) returns false and keeps its classification.
  */
 export function isClaudeReportFormatFailure(adapter: string, rawStdout: string): boolean {
-  if (harnessOfAdapter(adapter) === "opencode") return false;
+  const harness = harnessOfAdapter(adapter);
+  if (harness === "opencode" || harness === "agy") return false;
   if (adapter.startsWith("codex")) return false;
   // stream-json emits one event per line; the final result event decides.
   for (const line of rawStdout.split("\n").reverse()) {

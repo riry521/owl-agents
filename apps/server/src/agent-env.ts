@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { parseDotEnv } from "@owl/shared/env";
-import { OPENCODE_EXECUTABLE_ENV } from "@owl/shared";
+import { AGY_EXECUTABLE_ENV, AGY_LOGIN_PATTERNS_ENV, AGY_QUOTA_PATTERNS_ENV, OPENCODE_EXECUTABLE_ENV } from "@owl/shared";
 
 /**
  * Credentials that belong to Owl itself (connectors, the local API, the guard
@@ -66,6 +66,9 @@ const SHARED_CONFIGURATION_ENV_NAMES: ReadonlySet<string> = new Set([
   "OWL_CLAUDE_EXECUTABLE",
   "OWL_CODEX_EXECUTABLE",
   OPENCODE_EXECUTABLE_ENV,
+  AGY_EXECUTABLE_ENV,
+  AGY_QUOTA_PATTERNS_ENV,
+  AGY_LOGIN_PATTERNS_ENV,
   "OWL_PROVIDER_TIMEOUT_MS",
   "OWL_PROVIDER_IDLE_TIMEOUT_MS",
   "OWL_PROVIDER_RATE_LIMIT_RETRY_MAX",

@@ -14,6 +14,10 @@ export const ProviderSelectionMessages = defineMessages("providerSelection", {
     ja: "opencodeにはデフォルトのモデルがありません。OWL_PROVIDER_MODELへprovider/modelの形式で指定してください。",
     en: "opencode has no default model. Set OWL_PROVIDER_MODEL to a provider/model id.",
   },
+  agyModelMissing: {
+    ja: "agyにはデフォルトのモデルがありません。OWL_PROVIDER_MODELへagyのモデルIDを指定してください。",
+    en: "agy has no default model. Set OWL_PROVIDER_MODEL to an agy model id.",
+  },
   executableNotAbsolute: { ja: "{env}は絶対パスで指定してください。", en: "Set {env} to an absolute path." },
   executableMissing: {
     ja: "{harness} provider ({adapter}) が必要です。{env}へ絶対パスを指定するか、{binary}をPATHへ追加してください。Owlはprovider CLIを自動インストールしません。",

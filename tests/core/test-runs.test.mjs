@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
@@ -15,6 +15,7 @@ import { DEFAULT_TEST_RUN_SETTINGS, readTestRunSettings, validateTestRunSettings
 import { git, createTestRepo } from "../helpers/git.mjs";
 import { tempDir } from "../helpers/temp.mjs";
 import { openTestDatabase } from "../helpers/db.mjs";
+import { createTestCore } from "../helpers/core.mjs";
 
 const execFileAsync = promisify(execFile);
 const pass = "import { test } from 'node:test';\ntest('ok', () => {});\n";
@@ -609,4 +610,41 @@ test("a folder-unit Project prepares once for any number of units, in cwd, and n
   await writeFile(join(root, "backend/requirements.txt"), "b\n");
   await runTestFiles({ root, files, settings, run });
   assert.equal(prepared().length, 4);
+});
+
+/** The most files in flight at once when Core resolves a Project that runs by a saved setup record (concurrency unset) and runs `count` files. */
+async function peakOfSetupRun(t, testSetup, count) {
+  const { core, db } = await createTestCore(t, { version: "test-default-concurrency" });
+  if (testSetup !== null) {
+    const now = new Date().toISOString();
+    await db.createWriteLane().transact((tx) => {
+      tx.run("INSERT OR IGNORE INTO owners (id, display_name, created_at, updated_at) VALUES ('owner:default', 'Owner', ?, ?)", now, now);
+      tx.run("INSERT INTO settings (key, owner_id, schema_version, value_json, updated_at) VALUES ('test_setup', 'owner:default', '1.0.0', ?, ?)", JSON.stringify(testSetup), now);
+    });
+  }
+  const root = await createTestRepo(t);
+  const record = { status: "ready", test_run: { file_argv: ["run", "{file}"] }, executables: {}, sources: [], digests: { layout: "", tests: "", sources: "", settings: "" }, explicit_digest: null };
+  const project = { id: "p", canonical_path: root, test_run_json: null, test_run_detected_json: null, report_check_commands_json: null, setup_records: [record] };
+  const resolved = await core.workflow.testRuns.resolveProjectTestRun(project, root, { investigate: false });
+  assert.equal(resolved.source, "setup");
+  let running = 0;
+  let peak = 0;
+  const run = async () => {
+    peak = Math.max(peak, ++running);
+    await new Promise((done) => setTimeout(done, 5));
+    running -= 1;
+    return { exit_code: 0, timed_out: false, stdout: "", stderr: "", duration_ms: 5 };
+  };
+  const files = Array.from({ length: count }, (_, i) => `t${i}.test.mjs`);
+  assert.equal((await runTestFiles({ root, files, settings: resolved.settings, run })).files.length, count);
+  return peak;
+}
+
+test("a default concurrency of 1 in the test_setup setting runs the files of a saved setup record one at a time", async (t) => {
+  assert.equal(await peakOfSetupRun(t, { default_concurrency: 1 }, 4), 1);
+});
+
+test("without a default concurrency, half of the available parallelism runs at once", async (t) => {
+  const expected = Math.max(1, Math.floor(availableParallelism() / 2));
+  assert.equal(await peakOfSetupRun(t, null, expected + 2), expected);
 });

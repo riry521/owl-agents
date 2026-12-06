@@ -301,7 +301,11 @@ export function taskModelRole(task: {
  * `anyRoleDefault` is for Core callers: a role missing from stored settings gets its default, and the Librarian borrows the Advisor's entry first.
  * Workflow callers leave it off: only roles added after settings were first stored (designer, lead_designer, fixer) get a default, any other missing role is a settings error.
  */
-export function resolveRoleModel(db: Pick<CoreDatabase, "get">, role: string, options: { anyRoleDefault?: boolean } = {}): { model: string; provider: string; effort?: string } | undefined {
+export function resolveRoleModel(
+  db: Pick<CoreDatabase, "get">,
+  role: string,
+  options: { anyRoleDefault?: boolean; onMissingModel?: (provider: string) => void } = {},
+): { model: string; provider: string; effort?: string } | undefined {
   const defaultFor = (name: string) => (Object.hasOwn(DEFAULT_ROLE_MODELS, name) ? DEFAULT_ROLE_MODELS[name as keyof typeof DEFAULT_ROLE_MODELS] : undefined);
   const json = storedSettingJson(db, WF_MODEL_SETTINGS_KEY);
   if (json === undefined) return defaultFor(role);
@@ -326,6 +330,8 @@ export function resolveRoleModel(db: Pick<CoreDatabase, "get">, role: string, op
     // Settings stored before the Designer existed have no designer entry.
     ?? (options.anyRoleDefault || role === "designer" || role === "lead_designer" || role === "fixer" ? defaultFor(role) : undefined);
   if (!found || typeof found.model !== "string" || found.model.trim().length === 0 || typeof found.provider !== "string" || found.provider.trim().length === 0) {
+    // Lets a caller name a more specific cause than the generic error below.
+    if (typeof found?.provider === "string" && found.provider.trim().length > 0) options.onMissingModel?.(found.provider.trim().toLowerCase());
     throw validationError(`Stored model settings are missing a valid ${role} provider/model.`, { key: WF_MODEL_SETTINGS_KEY, role }, { code: "workflow.model_settings_role_invalid", values: { key: WF_MODEL_SETTINGS_KEY, role } });
   }
   if (found.effort !== undefined && (typeof found.effort !== "string" || !MODEL_SETTING_EFFORTS.includes(found.effort))) {

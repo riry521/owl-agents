@@ -1,6 +1,6 @@
 import { SocketModeClient } from "@slack/socket-mode";
 import { WebClient } from "@slack/web-api";
-import { CoreClient, commandEnvelope, formatIntegrationError } from "@owl/plugin-sdk";
+import { CoreClient, commandEnvelope, formatConnectorError } from "@owl/plugin-sdk";
 import {
   routeInboundMessage,
   answerDecisionButton,
@@ -34,6 +34,20 @@ import { markdownToMrkdwn } from "./markdown.js";
 
 const USER_MESSAGE_SUBTYPES: ReadonlySet<string> = new Set(["file_share", "thread_broadcast"]);
 
+/**
+ * False when Slack did not get the receipt. Why only a log and no Owner notice:
+ * the event is already here and is handled anyway, so nothing is lost.
+ */
+async function acknowledge(ack: () => Promise<void>): Promise<boolean> {
+  try {
+    await ack();
+    return true;
+  } catch (error) {
+    console.warn("[slack] Could not acknowledge a Slack event; handling it anyway:", error);
+    return false;
+  }
+}
+
 export class SlackConnector {
   private readonly config: SlackConfig;
   private readonly conversationChannelIds: readonly string[];
@@ -43,6 +57,8 @@ export class SlackConnector {
   private readonly socket: SocketModeClient;
   private readonly core: CoreClient;
   private readonly threadChannels = new Map<string, string>();
+  /** Messages and button presses handled although their ack failed, so Slack's redelivery is not handled again. */
+  private readonly unackedDeliveries = new Set<string>();
   private stopped = false;
 
   constructor(config: SlackConfig) {
@@ -64,7 +80,7 @@ export class SlackConnector {
   async start(): Promise<void> {
     this.socket.on("message", async ({ event, body, ack }) => {
       try {
-        await ack();
+        const acked = await acknowledge(ack);
         const message = event as (SlackMessage & {
           subtype?: string;
           bot_id?: string;
@@ -78,7 +94,12 @@ export class SlackConnector {
         if (!message || (message.subtype && !USER_MESSAGE_SUBTYPES.has(message.subtype))
           || message.bot_id || message.bot_profile || !message.user) return;
         if (!this.isConversationChannel(message.channel) && !this.decisionForThread(message)) return;
-        await this.handleMessage(message).catch((error) => this.reportMessageError(message.channel, error));
+        const key = `${message.channel}:${message.ts}`;
+        if (this.isRedelivery(key, acked)) return;
+        await this.handleMessage(message).catch((error) => {
+          this.unackedDeliveries.delete(key);
+          return this.reportMessageError(message.channel, error);
+        });
       } catch (error) {
         await this.reportEventError(error);
       }
@@ -86,9 +107,12 @@ export class SlackConnector {
 
     this.socket.on("interactive", async ({ body, ack }) => {
       try {
-        await ack();
+        const acked = await acknowledge(ack);
         if (!isSlackBlockActionsPayload(body)) return;
-        await this.handleInteraction(body).catch((error) => this.reportEventError(error));
+        // trigger_id names one press: a redelivery repeats it, a second click does not.
+        const key = body.trigger_id;
+        if (key && this.isRedelivery(key, acked)) return;
+        if (!await this.handleInteraction(body) && key) this.unackedDeliveries.delete(key);
       } catch (error) {
         await this.reportEventError(error);
       }
@@ -123,6 +147,14 @@ export class SlackConnector {
     await this.socket.disconnect();
     this.core.close();
     console.log("[slack] Disconnected");
+  }
+
+  /** True when this delivery was already handled after a failed ack. Remembers it while Slack may still redeliver. */
+  private isRedelivery(key: string, acked: boolean): boolean {
+    const handled = this.unackedDeliveries.has(key);
+    if (acked) this.unackedDeliveries.delete(key);
+    else this.unackedDeliveries.add(key);
+    return handled;
   }
 
   private async handleMessage(message: SlackMessage): Promise<void> {
@@ -198,30 +230,33 @@ export class SlackConnector {
     });
   }
 
-  private async handleInteraction(body: unknown): Promise<void> {
+  /** False when the press failed and was reported, so a redelivery may try it again. */
+  private async handleInteraction(body: unknown): Promise<boolean> {
     const payload = body as {
       actions?: Array<{ action_id: string; value: string }>;
       user?: { id: string };
       channel?: { id: string };
       message?: { ts: string };
     };
-    if (!payload.actions?.length) return;
+    if (!payload.actions?.length) return true;
     const interactionChannelId = payload.channel?.id;
     if (!interactionChannelId
       || (!this.conversationChannelIds.includes(interactionChannelId)
-        && !this.notificationChannelIds.includes(interactionChannelId))) return;
+        && !this.notificationChannelIds.includes(interactionChannelId))) return true;
 
     try {
       const action = payload.actions[0];
       const target = parseDecisionButtonId(action.action_id);
-      if (!target) return;
+      if (!target) return true;
       const answered = await answerDecisionButton(this.core, { source: "slack", target, fetchPendingDecisions: () => this.fetchPendingDecisions(), messageId: payload.message?.ts ?? null });
       if (answered.gone) throw new Error(answered.text);
       if (payload.channel) {
         await postSlackMessage(this.web, { channel: payload.channel.id, text: answered.text });
       }
+      return true;
     } catch (error) {
       await this.reportMessageError(payload.channel?.id, error);
+      return false;
     }
   }
 
@@ -331,8 +366,8 @@ export class SlackConnector {
   }
 
   private async reportMessageError(channelId: string | undefined, error: unknown): Promise<void> {
-    const message = formatIntegrationError("Owl", error, await this.core.language());
-    console.error(`[slack] Message processing failed: ${formatIntegrationError("Owl", error, "en")}`, error);
+    const message = formatConnectorError("Slack", error, await this.core.language());
+    console.error(`[slack] Message processing failed: ${formatConnectorError("Slack", error, "en")}`, error);
     if (!channelId) return;
     await postSlackMessage(this.web, {
       channel: channelId,
@@ -341,8 +376,8 @@ export class SlackConnector {
   }
 
   private async reportEventError(error: unknown): Promise<void> {
-    const message = formatIntegrationError("Owl", error, await this.core.language());
-    console.error(`[slack] Event processing failed: ${formatIntegrationError("Owl", error, "en")}`, error);
+    const message = formatConnectorError("Slack", error, await this.core.language());
+    console.error(`[slack] Event processing failed: ${formatConnectorError("Slack", error, "en")}`, error);
     // Event failures have no guaranteed source thread. Use the configured
     // conversation channels only as a visible diagnostic destination; a
     // failed post is logged and never retried as another provider.
@@ -384,6 +419,7 @@ export function resolveSlackAdvisorChannel(
 export function isSlackBlockActionsPayload(value: unknown): value is {
   readonly type: "block_actions";
   readonly actions: readonly { readonly action_id: string; readonly value: string }[];
+  readonly trigger_id?: string;
 } {
   const payload = asRecord(value);
   return payload?.type === "block_actions" && Array.isArray(payload.actions);

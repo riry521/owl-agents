@@ -11,7 +11,7 @@ import { buildAgentEnv } from "./agent-env.js";
 import { providerConfigurationIssue, providerSelection, resolveExecutableForSelection, type ProviderSelection } from "./provider-selection.js";
 import type { GuardTokenIssuer } from "@owl/shared/guard-token";
 import type { PromptObserver, ProviderErrorObserver } from "@owl/shared";
-import { AUTO_WORK_JUDGMENT_UNAVAILABLE, DECISION_ANSWER_TRIAGE_UNAVAILABLE, OPENCODE_EXECUTABLE_ENV, type OpencodeChildOutcome, type OpencodeChildRun } from "@owl/shared";
+import { AGY_EXECUTABLE_ENV, AUTO_WORK_JUDGMENT_UNAVAILABLE, DECISION_ANSWER_TRIAGE_UNAVAILABLE, OPENCODE_EXECUTABLE_ENV, type OpencodeChildOutcome, type OpencodeChildRun } from "@owl/shared";
 import { runOpencodeChild } from "./opencode-child.js";
 import type { PlanUsageSnapshot } from "@owl/shared/plan-usage";
 
@@ -117,7 +117,7 @@ export async function resolveAgentExecutables(
   selection: ProviderSelection,
   selectedExecutable: string | undefined,
   pathValue: string,
-): Promise<{ claude?: string; codex?: string; opencode?: string }> {
+): Promise<{ claude?: string; codex?: string; opencode?: string; agy?: string }> {
   const configuredClaude = process.env.OWL_CLAUDE_EXECUTABLE?.trim()
     ?? (selection.harness === "claude" ? process.env.OWL_PROVIDER_EXECUTABLE?.trim() : undefined);
   const configuredCodex = process.env.OWL_CODEX_EXECUTABLE?.trim();
@@ -131,7 +131,11 @@ export async function resolveAgentExecutables(
   const opencode = selection.harness === "opencode" && selectedExecutable
     ? selectedExecutable
     : configuredOpencode && configuredOpencode.startsWith("/") ? configuredOpencode : await resolveBinary("opencode", pathValue);
-  return { ...(claude ? { claude } : {}), ...(codex ? { codex } : {}), ...(opencode ? { opencode } : {}) };
+  const configuredAgy = process.env[AGY_EXECUTABLE_ENV]?.trim();
+  const agy = selection.harness === "agy" && selectedExecutable
+    ? selectedExecutable
+    : configuredAgy && configuredAgy.startsWith("/") ? configuredAgy : await resolveBinary("agy", pathValue);
+  return { ...(claude ? { claude } : {}), ...(codex ? { codex } : {}), ...(opencode ? { opencode } : {}), ...(agy ? { agy } : {}) };
 }
 
 /** Environment variable names that hold custom provider API keys. */
@@ -148,7 +152,7 @@ function guardEnvironment(guard: AgentGuardConfiguration | undefined): Record<st
 export interface HybridExecutorRuntime {
   readonly owlRoot: string;
   readonly env: Readonly<Record<string, string>>;
-  readonly executables: { readonly claude?: string; readonly codex?: string; readonly opencode?: string };
+  readonly executables: { readonly claude?: string; readonly codex?: string; readonly opencode?: string; readonly agy?: string };
   readonly guardToken?: GuardTokenIssuer;
   readonly runOpencode?: (run: OpencodeChildRun) => Promise<OpencodeChildOutcome>;
 }
@@ -271,9 +275,11 @@ export async function createExternalAgentRunner(owlRoot: string, useStub: boolea
         delete env.OWL_CLAUDE_EXECUTABLE;
         delete env.OWL_CODEX_EXECUTABLE;
         delete env[OPENCODE_EXECUTABLE_ENV];
+        delete env[AGY_EXECUTABLE_ENV];
         if (executables.claude) env.OWL_CLAUDE_EXECUTABLE = executables.claude;
         if (executables.codex) env.OWL_CODEX_EXECUTABLE = executables.codex;
         if (executables.opencode) env[OPENCODE_EXECUTABLE_ENV] = executables.opencode;
+        if (executables.agy) env[AGY_EXECUTABLE_ENV] = executables.agy;
 
         let model = selection.model;
         const providerConfigs: Record<string, { adapter: string; backend_url?: string; api_key_env?: string }> = {};

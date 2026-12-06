@@ -685,6 +685,9 @@ export interface CoreOptions {
   readonly homeDir?: string;
   /** Persists the Owner-chosen knowledge directory ("" = `<owlRoot>/knowledge`). Without it the location is fixed. */
   readonly knowledgeStorage?: KnowledgeStoragePersistence;
+  /** Timings of the knowledge storage monitor: probes, probe retries and how long background work waits out an outage. `fs` lets tests fake the drive. */
+  readonly knowledgeStorageMonitor?: Pick<import("./knowledge-location.js").KnowledgeLocationOptions,
+    "fs" | "pollIntervalMs" | "unavailablePollIntervalMs" | "probeTimeoutMs" | "probeRetries" | "probeRetryDelayMs" | "waitLimitMs">;
   /** Root directory for Work and Advisor worktrees. Defaults to `<owlRoot>/.owl-workspaces` when unset. */
   readonly workspacesRoot?: string;
   /** Replaces the process-starting runner of Core test runs (tests). */
@@ -803,6 +806,8 @@ export interface CoreDispatcherOptions {
   readonly manager_retry_delay_ms?: number;
   /** Upper bound (JSON characters) of the per-Task report digests alone given to the final check; the rest of the input (tasks, criteria) is not counted. Defaults to FINAL_REPORTS_MAX_CHARS. */
   readonly final_reports_max_chars?: number;
+  /** Upper bound (characters) of the whole final check or replan Manager prompt; agent-runtime shrinks the input to fit it. Defaults to MANAGER_PROMPT_MAX_CHARS. */
+  readonly manager_prompt_max_chars?: number;
   /** How often the dead/idle agent scan runs. Defaults to 60000. */
   readonly stale_check_interval_ms?: number;
 }
