@@ -100,7 +100,7 @@ async function setup(t) {
 const contains = (value, text) => JSON.stringify(value).includes(text);
 
 test("a legacy vault is archived at start, and everything saved afterwards is a valid page that is found and recalled", async (t) => {
-  const { parent, vault, core, workId, tagCalls, opsCalls } = await setup(t);
+  const { vault, core, workId, tagCalls, opsCalls } = await setup(t);
 
   // 1. The old files moved out; the vault starts as an empty pages vault.
   assert.ok(!existsSync(join(vault, "notes")) && !existsSync(join(vault, "research")) && !existsSync(join(vault, "Home.md")));

@@ -241,24 +241,34 @@ function keyEvent({ shiftKey = false, isComposing = false, keyCode = 13 } = {}) 
   };
 }
 
-test('desktop: plain Enter is a newline, not a send', async () => {
-  postMessageCalls = 0;
-  const { textarea } = renderAdvisor(false);
-  const { event, wasPrevented } = keyEvent({ shiftKey: false });
-  textarea.onKeyDown(event);
-  await new Promise((r) => setImmediate(r));
-  assert.equal(wasPrevented(), false, 'plain Enter should not be intercepted');
-  assert.equal(postMessageCalls, 0);
-});
-
-test('desktop: Shift+Enter sends', async () => {
-  postMessageCalls = 0;
-  const { textarea } = renderAdvisor(false);
-  const { event, wasPrevented } = keyEvent({ shiftKey: true });
-  textarea.onKeyDown(event);
-  await new Promise((r) => setImmediate(r));
-  assert.equal(wasPrevented(), true, 'Shift+Enter should send instead of inserting a newline');
-  assert.equal(postMessageCalls, 1);
+test('desktop: plain Enter is a newline and Shift+Enter sends; touch devices never send on a key, including Shift+Enter', async () => {
+  {
+    postMessageCalls = 0;
+    const { textarea } = renderAdvisor(false);
+    const { event, wasPrevented } = keyEvent({ shiftKey: false });
+    textarea.onKeyDown(event);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(wasPrevented(), false, 'plain Enter should not be intercepted');
+    assert.equal(postMessageCalls, 0);
+  }
+  {
+    postMessageCalls = 0;
+    const { textarea } = renderAdvisor(false);
+    const { event, wasPrevented } = keyEvent({ shiftKey: true });
+    textarea.onKeyDown(event);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(wasPrevented(), true, 'Shift+Enter should send instead of inserting a newline');
+    assert.equal(postMessageCalls, 1);
+  }
+  {
+    postMessageCalls = 0;
+    const { textarea } = renderAdvisor(true);
+    const { event, wasPrevented } = keyEvent({ shiftKey: true });
+    textarea.onKeyDown(event);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(wasPrevented(), false, 'touch devices should only send via the send button');
+    assert.equal(postMessageCalls, 0);
+  }
 });
 
 test('desktop: Shift+Enter is ignored while composing (IME)', async () => {
@@ -288,22 +298,9 @@ test('desktop: Shift+Enter is ignored while composing (IME)', async () => {
   assert.equal(postMessageCalls, 0);
 });
 
-test('touch devices never send on a key, including Shift+Enter', async () => {
-  postMessageCalls = 0;
-  const { textarea } = renderAdvisor(true);
-  const { event, wasPrevented } = keyEvent({ shiftKey: true });
-  textarea.onKeyDown(event);
-  await new Promise((r) => setImmediate(r));
-  assert.equal(wasPrevented(), false, 'touch devices should only send via the send button');
-  assert.equal(postMessageCalls, 0);
-});
-
-test('the textarea asks mobile keyboards for a return key, not a send key', () => {
+test('the textarea asks mobile keyboards for a return key, and the hint text switches between desktop and touch phrasing', () => {
   const { textarea } = renderAdvisor(false);
   assert.equal(textarea.enterKeyHint, 'enter');
-});
-
-test('the hint text switches between desktop and touch phrasing', () => {
   const desktop = renderAdvisor(false);
   assert.equal(desktop.hint.children, 'DESKTOP_HINT');
 
@@ -641,7 +638,7 @@ const tEn = realT('en');
 const label = (t, session, extra = {}) => advisorIndicatorLabel({ t, session, sending: false, stopping: false, pausedLabel: null, ...extra });
 const act = (state, tool_name = null, background_count = 0) => ({ activity: { state, tool_name, background_count } });
 
-test('the indicator names each activity', () => {
+test('the indicator names each activity, applies its priority and adds background to the main label', () => {
   assert.equal(label(tJa, { running_turns: 1, ...act('thinking') }), '考え中…');
   assert.equal(label(tJa, { running_turns: 1, ...act('tool', 'Bash') }), 'Bash を実行中…');
   assert.equal(label(tJa, { running_turns: 1, ...act('subagent') }), 'サブエージェント実行中…');
@@ -651,9 +648,6 @@ test('the indicator names each activity', () => {
   assert.equal(label(tEn, { running_turns: 1, ...act('tool', 'Bash') }), 'Running Bash…');
   assert.equal(label(tEn, { running_turns: 1, ...act('subagent') }), 'Subagent running…');
   assert.equal(label(tEn, { running_turns: 0, ...act(null, null, 2) }), 'Running in background (2)');
-});
-
-test('the indicator priority', () => {
   const busy = { running_turns: 1, queued_turns: 1 };
   assert.equal(label(tJa, { ...busy, ...act('tool', 'Bash') }, { stopping: true }), '止めています…');
   assert.equal(label(tJa, { ...busy, ...act('tool', 'Bash') }, { pausedLabel: 'P' }), 'Bash を実行中…');
@@ -664,9 +658,6 @@ test('the indicator priority', () => {
   assert.equal(label(tJa, { running_turns: 0, queued_turns: 1 }), '順番待ち…');
   assert.equal(label(tJa, { running_turns: 0, queued_turns: 0, ...act(null, null, 1) }), 'バックグラウンドで実行中（1件）');
   assert.equal(label(tJa, { running_turns: 0, queued_turns: 0 }), '考え中…');
-});
-
-test('background is added to the main label', () => {
   assert.equal(label(tJa, { running_turns: 1, ...act('tool', 'Bash', 2) }), 'Bash を実行中… / バックグラウンドで実行中（2件）');
   assert.equal(label(tJa, { running_turns: 1, ...act('thinking', null, 1) }), '考え中… / バックグラウンドで実行中（1件）');
   assert.equal(label(tJa, { running_turns: 1, ...act(null, null, 1) }, { stopping: true }), '止めています… / バックグラウンドで実行中（1件）');
@@ -751,7 +742,7 @@ test('an uploading item disables the send button, shows the hint and blocks Shif
   assert.equal(postMessageCalls, 0);
 });
 
-test('attachment only and body plus attachment each post once with the attachment ids', async () => {
+test('attachment only and body plus attachment each post once with the attachment ids; a body-only send passes an empty attachment list', async () => {
   for (const [text, expectedBody] of [['', ''], ['hello', 'hello']]) {
     resetDraftSpy({ items: [{ id: 'i1', status: 'ready', attachmentId: 'a1' }], attachmentIds: ['a1'] });
     const { button, harness, textarea } = renderAdvisor(false, null, false);
@@ -762,14 +753,13 @@ test('attachment only and body plus attachment each post once with the attachmen
     assert.deepEqual(postMessageArgs, [['conv-1', expectedBody, ['a1']]]);
     assert.equal(draftSpy.clears, 1);
   }
-});
-
-test('a body-only send passes an empty attachment list', async () => {
-  resetDraftSpy();
-  const { textarea } = renderAdvisor(false);
-  textarea.onKeyDown(keyEvent({ shiftKey: true }).event);
-  await new Promise((r) => setImmediate(r));
-  assert.deepEqual(postMessageArgs, [['conv-1', 'hello', []]]);
+  {
+    resetDraftSpy();
+    const { textarea } = renderAdvisor(false);
+    textarea.onKeyDown(keyEvent({ shiftKey: true }).event);
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(postMessageArgs, [['conv-1', 'hello', []]]);
+  }
 });
 
 test('paste adds no attachment while the conversation id is unknown', () => {

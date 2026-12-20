@@ -88,7 +88,7 @@ export {
   type TokenUsageTotals,
   type TokenUsageWorkTotals,
 } from "./token-usage-report.js";
-export { EXTERNAL_DATA_POLICY, KNOWLEDGE_EXTERNAL_COMMAND_RULE, MINIMAL_CODE_RULES, WORKER_OWN_SUBAGENT_RULES, WORKER_SUBAGENT_RULES, WORKING_STYLE_RULES, workerOwnSubagentRules, workerSubagentRules, type ResearcherPromptRef } from "./agent-rules.js";
+export { EXTERNAL_DATA_POLICY, KNOWLEDGE_EXTERNAL_COMMAND_RULE, MINIMAL_CODE_RULES, TEST_KEEP_CRITERIA, WORKER_OWN_SUBAGENT_RULES, WORKER_SUBAGENT_RULES, WORKING_STYLE_RULES, workerOwnSubagentRules, workerSubagentRules, type ResearcherPromptRef } from "./agent-rules.js";
 export * from "./research-subagent.js";
 export { PROCESS_SKILLS_INSTALL_COMMANDS, PROCESS_SKILLS_PROMPT_FILES, PROCESS_SKILLS_SETTINGS_KEY, renderProcessSkills, type ProcessSkillsHarness, type ProcessSkillsInstallCommand, type ProcessSkillsPackForPrompt, type ProcessSkillsRole, type ProcessSkillsSettings } from "./process-skills.js";
 export {
@@ -140,6 +140,7 @@ export { renderWorkspaceToolsNote } from "./workspace-tools-note.js";
 export {
   DEFAULT_VERIFICATION_POLICY_SETTINGS,
   VERIFICATION_POLICY_SETTINGS_KEY,
+  TEST_RUN_CHECK_PREFIX,
   readVerificationPolicySettings,
   validateVerificationPolicyPatch,
   VerificationPolicySettingsValidationError,
@@ -402,7 +403,7 @@ export interface ProviderExecutionRequest {
 export interface ProviderResponse { readonly adapter: string; readonly stdout: string; readonly stderr: string; readonly exit_code: number | null; readonly signal: string | null; readonly pid?: number; readonly provider_session_id?: string; readonly format?: "provider-json" | "canonical-jsonl" | "plain-text"; }
 /** What a provider session is doing now. For display only; never a turn outcome. */
 export interface SessionActivity {
-  readonly state: "thinking" | "tool" | "subagent" | null;
+  readonly state: "thinking" | "tool" | "subagent" | "compacting" | null;
   readonly tool_name: string | null;
   readonly background_count: number;
 }
@@ -604,7 +605,7 @@ export const CANONICAL_EVENT_ALIASES = {
 
 export { ClaudeStreamReader } from "./agent-stream.js";
 export * from "./token-relay.js";
-export { PROCESS_GROUP_REAP_GRACE_MS, appendCapped, createOutputCapture, isPidAlive, isProcessGroupAlive, reapProcessGroup, runCliVersion, runProcess, signalProcessGroup, type CliVersionResult, type ReapProcessGroupOptions, type RunProcessOptions, type RunProcessResult, type SignalableProcess, type SignalProcessGroupOptions } from "./process-group.js";
+export { PROCESS_GROUP_REAP_GRACE_MS, RUN_MARK_ENV, createRunSandbox, type RunSandbox, appendCapped, createOutputCapture, isPidAlive, isProcessGroupAlive, reapProcessGroup, runCliVersion, runProcess, signalProcessGroup, type CliVersionResult, type ReapProcessGroupOptions, type RunProcessOptions, type RunProcessResult, type SignalableProcess, type SignalProcessGroupOptions } from "./process-group.js";
 export { OWL_INSTANCE_ID_ENV, OWL_MARKER_PATTERN, resolveInstanceId } from "./instance-id.js";
 export * from "./child-runs.js";
 export * from "./acceptance-defect.js";

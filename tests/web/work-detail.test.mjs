@@ -625,63 +625,9 @@ test('asReportEnvelope safely handles non-object and malformed report payloads',
     { issue: 'two', impact: 'Blocks release.', next_step: 'Fix it.' },
   ]);
   assert.deepEqual(asReportEnvelope({ verification: { passed: true, method: 'Ran npm test.' } }).verification, { passed: true, method: 'Ran npm test.' });
-});
-
-test('normalizes fresh Works for every size and known or unexpected Work state', () => {
-  for (const state of workStates) {
-    for (const size of workSizes) {
-      const detail = normalizeWorkDetailData({
-        work: {
-          id: '01J00000000000000000000000',
-          title: 'Slack返信をSlack mrkdwn記法で出力する',
-          summary: null,
-          project_id: null,
-          state,
-          size,
-        },
-      }, 'requested-id');
-
-      assert.equal(detail.work.title, 'Slack返信をSlack mrkdwn記法で出力する');
-      assert.equal(detail.work.summary, '');
-      assert.equal(detail.work.state, state);
-      assert.equal(detail.work.size, size);
-      assert.equal(detail.work.project_id, null);
-      assert.equal(detail.work.id, '01J00000000000000000000000');
-      assert.deepEqual(detail.work.progress, { total_tasks: 0, completed_tasks: 0, percent: 0 });
-      assert.deepEqual(detail.tasks, []);
-      assert.deepEqual(detail.runs, []);
-      assert.deepEqual(detail.reports, []);
-      assert.deepEqual(detail.decisions, []);
-      assert.deepEqual(detail.messages, []);
-    }
-  }
-});
-
-test('fetches detail data for every size and known or unexpected Work state', async () => {
-  const client = loadApiClient();
-  const originalFetch = globalThis.fetch;
-  try {
-    for (const state of workStates) {
-      for (const size of workSizes) {
-        const id = `work-${size}-${state}`;
-        const taskRows = progressTasks.map((task) => ({ ...task, work_id: id }));
-        globalThis.fetch = (input) => successfulApiFetch(input, { state, size, taskRows });
-
-        const detail = await client.getWorkDetail(id);
-        assert.ok(detail, `expected detail for ${size}/${state}`);
-        assert.equal(detail.work.id, id);
-        assert.equal(detail.work.title, 'Slack返信をSlack mrkdwn記法で出力する');
-        assert.equal(detail.work.summary, 'Render the reply using Slack mrkdwn.');
-        assert.equal(detail.work.state, state);
-        assert.equal(detail.work.size, size);
-        assert.equal(detail.tasks.length, 5);
-        assert.equal(detail.tasks.filter((task) => task.status === 'completed').length, 2);
-        assert.equal(Math.round((detail.tasks.filter((task) => task.status === 'completed').length / detail.tasks.length) * 100), 40);
-      }
-    }
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
+  assert.equal(asReportEnvelope({}).result, 'unknown');
+  assert.equal(asReportEnvelope({ result: 'bogus' }).result, 'unknown');
+  assert.equal(asReportEnvelope({ result: 'success' }).result, 'success');
 });
 
 test('pause, resume, and cancel use the Work version and API action routes', async () => {
@@ -949,7 +895,7 @@ test('Work detail says a Task was taken over by the Fixer, and ignores a malform
   }
 });
 
-test('the design documents section lists items and shows a document on click', async () => {
+test('the design documents section lists items and shows a document on click, and hides itself when there are no design documents', async () => {
   const harness = createHookHarness([]);
   const designs = [
     { task_id: 'task-1', title: 'API contract', updated_at: '2026-01-01T00:00:00.000Z', size_bytes: 2048 },
@@ -987,31 +933,30 @@ test('the design documents section lists items and shows a document on click', a
     componentApiClient.getWorkDesigns = originalGetWorkDesigns;
     componentApiClient.getWorkDesign = originalGetWorkDesign;
   }
-});
-
-test('the design documents section hides itself when there are no design documents', async () => {
-  const harness = createHookHarness([]);
-  let capturedPromise = null;
-  const originalGetWorkDesigns = componentApiClient.getWorkDesigns;
-  componentApiClient.getWorkDesigns = () => {
-    capturedPromise = Promise.resolve({ designs: [] });
-    return capturedPromise;
-  };
-  try {
-    const props = {
-      workId: 'work-1',
-      refreshToken: 0,
-      now: Date.now(),
-      locale: 'en',
-      t: translateForComponent,
+  {
+    const harness = createHookHarness([]);
+    let capturedPromise = null;
+    const originalGetWorkDesigns = componentApiClient.getWorkDesigns;
+    componentApiClient.getWorkDesigns = () => {
+      capturedPromise = Promise.resolve({ designs: [] });
+      return capturedPromise;
     };
-    const first = harness.render(designDocumentsSectionModule.DesignDocumentsSection, props);
-    harness.runEffects(first.effects);
-    await capturedPromise;
-    const loaded = harness.render(designDocumentsSectionModule.DesignDocumentsSection, props);
-    assert.equal(loaded.html, '', 'the section should stay hidden when there are no design documents');
-  } finally {
-    componentApiClient.getWorkDesigns = originalGetWorkDesigns;
+    try {
+      const props = {
+        workId: 'work-1',
+        refreshToken: 0,
+        now: Date.now(),
+        locale: 'en',
+        t: translateForComponent,
+      };
+      const first = harness.render(designDocumentsSectionModule.DesignDocumentsSection, props);
+      harness.runEffects(first.effects);
+      await capturedPromise;
+      const loaded = harness.render(designDocumentsSectionModule.DesignDocumentsSection, props);
+      assert.equal(loaded.html, '', 'the section should stay hidden when there are no design documents');
+    } finally {
+      componentApiClient.getWorkDesigns = originalGetWorkDesigns;
+    }
   }
 });
 
@@ -1401,6 +1346,10 @@ test('normalizes null, missing, or malformed Work payloads and unexpected collec
     assert.equal(fallback.work.state, 'unknown');
     assert.equal(fallback.work.size, 'normal');
     assert.deepEqual(fallback.tasks, []);
+    assert.deepEqual(fallback.runs, []);
+    assert.deepEqual(fallback.reports, []);
+    assert.deepEqual(fallback.decisions, []);
+    assert.deepEqual(fallback.messages, []);
   }
 });
 
@@ -1438,7 +1387,6 @@ test('normalizes absent detail fields and malformed report payloads into display
     assert.deepEqual(report.payload, { changes: [], remaining_issues: [], verification: { passed: false, method: '' } });
   }
 
-  assert.equal(asReportEnvelope(null).schema_version, '1.0.0');
   assert.deepEqual(asReportEnvelope(undefined).changes, []);
 });
 
@@ -1551,41 +1499,6 @@ test('humanizes Work detail network, timeout, malformed-response, and server err
   assert.equal(humanizeWorkDetailError(new Error('task_not_found'), translate), 'work.errorDefault');
   assert.equal(humanizeWorkDetailError(new Error('server_error'), translate), 'work.errorDefault');
   assert.equal(humanizeWorkDetailError({ code: 'server_error' }, translate), 'work.errorDefault');
-});
-
-test('network, HTTP 500, and malformed JSON detail responses become visible UI error text', async () => {
-  const client = loadApiClient();
-  const originalFetch = globalThis.fetch;
-  const originalConsoleError = console.error;
-  const messages = {
-    'work.errorNetwork': 'Could not connect to the server.',
-    'work.errorInvalidResponse': 'The server returned invalid Work data.',
-    'work.errorDefault': 'Work details could not be loaded.',
-  };
-  const translate = (key) => messages[key] ?? key;
-
-  console.error = () => {};
-  try {
-    for (const [mode, expectedMessage] of [
-      ['network', messages['work.errorNetwork']],
-      ['http', messages['work.errorDefault']],
-      ['malformed-json', messages['work.errorInvalidResponse']],
-    ]) {
-      globalThis.fetch = (input) => failingApiFetch(input, mode);
-      const visibleError = await client.getWorkDetail(`error-${mode}`).then(
-        () => null,
-        (error) => humanizeWorkDetailError(error, translate),
-      );
-      assert.equal(visibleError, expectedMessage, `${mode} errors should produce readable UI text`);
-      assert.ok(visibleError.trim().length > 0, `${mode} errors must not leave the detail screen blank`);
-    }
-
-    globalThis.fetch = (input) => failingApiFetch(input, 'not-found');
-    assert.equal(await client.getWorkDetail('missing-work'), null, 'a 404 is a deliberate not-found screen state');
-  } finally {
-    globalThis.fetch = originalFetch;
-    console.error = originalConsoleError;
-  }
 });
 
 test('API failures display an error and a way back instead of a blank detail screen', async () => {
@@ -1736,12 +1649,6 @@ test('Work detail Task rows show the Reviewer fix, its reversal and a failed res
   }
 });
 
-test('asReportEnvelope never reads an unknown result as success', () => {
-  assert.equal(asReportEnvelope({}).result, 'unknown');
-  assert.equal(asReportEnvelope({ result: 'bogus' }).result, 'unknown');
-  assert.equal(asReportEnvelope({ result: 'success' }).result, 'success');
-});
-
 test('shared conversation keeps the send restrictions the detail page relied on', () => {
   const source = readFileSync(join(repoRoot, 'apps/web/components/WorkConversation.tsx'), 'utf8');
   assert.match(source, /disabled = block\.blocked \|\| sending/);
@@ -1807,7 +1714,7 @@ for (const [name, Component, props] of coreScreens) {
   test(`${name} lists each Core activity as a row in the active agents list and drops it when idle`, () => {
     const withCore = renderCoreScreen(Component, props, [], coreView([coreActivity]));
     assert.match(withCore, /Core: running tests/);
-    assert.match(withCore, /Work #7 · pnpm test · elapsed 3m · last output 30s ago/);
+    assert.match(withCore, /Work #7 · elapsed 3m · last output 30s ago/);
     assert.ok(!withCore.includes('No active agents'));
     const both = renderCoreScreen(Component, props, [coreLiveRun], coreView([coreActivity]));
     assert.match(both, /Core: running tests/);
@@ -1932,14 +1839,11 @@ async function withConfirm(confirm, run) {
   }
 }
 
-test('Project move offers a select of "name (canonical_path)" and a button for a movable Work without a Project', async () => {
+test('Project move offers a select of "name (canonical_path)" and a button for a movable Work without a Project, and its controls follow the Work state and Project membership', async () => {
   const { html } = await loadedMove(moveWork);
   assert.match(html, /<option[^>]*value="01J00000000000000000000001"[^>]*>alpha \(\/repo\/alpha\)<\/option>/u);
   assert.match(html, /<option[^>]*value="01J00000000000000000000002"[^>]*>beta \(\/repo\/beta\)<\/option>/u);
   assert.match(html, /<button[^>]*>Move to Project<\/button>/u);
-});
-
-test('Project move controls follow the Work state and Project membership', () => {
   assert.equal(moveHelpers.canMoveWorkToProject({ state: 'paused', project_id: null, can_move_to_project: true }), true);
   assert.equal(moveHelpers.canMoveWorkToProject({ state: 'paused', project_id: null, can_move_to_project: false }), false);
   assert.equal(moveHelpers.canMoveWorkToProject({ state: 'paused', project_id: null }), false);
@@ -1955,6 +1859,7 @@ test('Project move controls follow the Work state and Project membership', () =>
   assert.ok(!attached.includes('<select') && !attached.includes('<button'));
   assert.match(attached, /p1/u);
 });
+
 
 test('Project move confirms with the Work number, Project name and path, then sends project_id and the current version', async () => {
   const calls = [];

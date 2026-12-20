@@ -82,14 +82,9 @@ async function workerProviderRequest(hybridMode) {
   return calls[0];
 }
 
-test("hybrid Worker requests enable Owl dispatch MCP", async () => {
-  const request = await workerProviderRequest(true);
-  assert.equal(request.env.OWL_DISPATCH_MCP, "1");
-});
-
-test("regular Worker requests keep Owl dispatch MCP disabled", async () => {
-  const request = await workerProviderRequest(false);
-  assert.equal(request.env.OWL_DISPATCH_MCP, undefined);
+test("hybrid Worker requests enable Owl dispatch MCP and regular ones keep it disabled", async () => {
+  assert.equal((await workerProviderRequest(true)).env.OWL_DISPATCH_MCP, "1");
+  assert.equal((await workerProviderRequest(false)).env.OWL_DISPATCH_MCP, undefined);
 });
 
 test("Worker output rejects a report without the required delegation record", () => {

@@ -35,9 +35,9 @@ export function parseAnthropicModels(markdown: string): string[] {
   return [...new Set([...row.matchAll(/`(claude-[a-z0-9-]+)`/gu)].map((match) => match[1]))];
 }
 
-export async function getOfficialModels(provider: BuiltinProvider): Promise<string[]> {
+export async function getOfficialModels(provider: BuiltinProvider, options: { fresh?: boolean } = {}): Promise<string[]> {
   const cached = cache.get(provider);
-  if (cached && cached.expiresAt > Date.now()) return [...cached.models];
+  if (!options.fresh && cached && cached.expiresAt > Date.now()) return [...cached.models];
   const inFlight = pending.get(provider);
   if (inFlight) return [...await inFlight];
 
@@ -55,7 +55,8 @@ export async function getOfficialModels(provider: BuiltinProvider): Promise<stri
     return [...await request];
   } catch (error) {
     cache.set(provider, { models: cached?.models ?? [], expiresAt: Date.now() + 10 * 60_000 });
-    if (cached?.models.length) return [...cached.models];
+    // A forced refresh must report the failure; later cached reads still serve the kept list.
+    if (cached?.models.length && !options.fresh) return [...cached.models];
     throw error;
   } finally {
     pending.delete(provider);
@@ -292,9 +293,16 @@ export function refreshOpencodeModelCatalog(options: { executable?: string; env?
 const AGY_MODELS_TIMEOUT_MS = 20_000;
 
 let refreshedAgyCatalog: string[] | null = null;
+let agyRefresh: Promise<boolean> | null = null;
 
-/** Reads `agy models` and keeps the ids for the model selectors. */
-export async function refreshAgyModelCatalog(options: { executable?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number } = {}): Promise<boolean> {
+/** Reads `agy models` and keeps the ids for the model selectors. Concurrent calls share one run. */
+export function refreshAgyModelCatalog(options: { executable?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number } = {}): Promise<boolean> {
+  if (agyRefresh) return agyRefresh;
+  agyRefresh = runAgyModelRefresh(options).finally(() => { agyRefresh = null; });
+  return agyRefresh;
+}
+
+async function runAgyModelRefresh(options: { executable?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number }): Promise<boolean> {
   const env = options.env ?? process.env;
   try {
     const executable = options.executable ?? findExecutable(env, AGY_EXECUTABLE_ENV, "agy");
@@ -330,4 +338,22 @@ export function harnessKnownModels(
     if (harness === "agy") return agyKnownModels(storedModels().agy);
     return undefined;
   };
+}
+
+/**
+ * Re-reads every provider's model list now (Codex, opencode, agy and the uncached Anthropic list)
+ * and returns the ids of providers that failed; their previous lists stay in place.
+ */
+export async function refreshAllModelCatalogs(): Promise<string[]> {
+  const jobs: [string, Promise<boolean>][] = [
+    ["openai", refreshCodexModelCatalog()],
+    ["opencode", refreshOpencodeModelCatalog()],
+    ["agy", refreshAgyModelCatalog()],
+    ...(Object.keys(SOURCES) as BuiltinProvider[]).map((provider): [string, Promise<boolean>] => [
+      provider,
+      getOfficialModels(provider, { fresh: true }).then(() => true, () => false),
+    ]),
+  ];
+  const results = await Promise.all(jobs.map(([, job]) => job));
+  return jobs.flatMap(([id], i) => (results[i] ? [] : [id]));
 }

@@ -13,6 +13,7 @@ import {
   appendEventInTransaction,
   REPLAN_PLAN_STALE,
   REPLAN_WORK_NOT_RUNNING,
+  openCriteriaOwnerDecisionInTransaction,
   openRemakeLimitDecisionInTransaction,
   stopTaskForNoProgressInTransaction,
   reduceTaskInTransaction,
@@ -27,14 +28,14 @@ import { isDesignHanded, markDesignsHanded } from "./design-handoff-store";
 import { markReviewHanded, reviewByRun } from "./work-review-store";
 import { workReviewContext } from "./work-review-material";
 import {
-  criteriaRelaxationsOfWork, autoRecoveryForManager, autoRecoveryLimit, autoRecoveryUsed, 
+  criteriaRelaxationsOfWork, movedCriteriaOfWork, autoRecoveryForManager, autoRecoveryLimit, autoRecoveryUsed,
   recordAutoRecoveryInTransaction, startAutoRecoveryInTransaction, transientRecoveryPendingUntil,
   transientRecoveryResumeAt, withAutoRecoveryTried,
 } from "./auto-recovery";
 import { finalCriteriaIndex, goalShortfallsOfWork, recordFinalGoalShortfalls, settleFinalVerdict, type FinalCriterionRef, type SettledFinalVerdict } from "./goal-shortfalls";
 import { assertAgentRunNotStopped, isAgentRunStopped } from "./agent-run-stop.js";
 import { resolveRoleModel, mergeConflictPaths } from "./workflow-engine";
-import { isPlanRejection, validatePlan, validateReplan, type PlannedApproach, type ReplanAction, type ReplanPlan, type ReplanSnapshot } from "./replan-plan";
+import { criterionKey, isPlanRejection, namedCriteria, validatePlan, validateReplan, type PlannedApproach, type ReplanAction, type ReplanPlan, type ReplanSnapshot } from "./replan-plan";
 import type { PlanWaitFor, PrerequisiteCondition, PrerequisiteSpec } from "@owl/shared/prerequisite";
 import { isPidAlive, isProcessGroupAlive } from "@owl/shared/process-group";
 import { remakeLimits } from "./remake-limits.js";
@@ -44,7 +45,8 @@ import { progressGuard } from "./progress-guard.js";
 import { evaluateRemakeGate } from "./remake-gate.js";
 import { lineagePartialReportPayloads, lineageRootOf, lineageUsage, restartLineageBudgetInTransaction } from "./task-lineage.js";
 import { remakeLimitBrief, type RemakeLimitReason } from "./decision-brief.js";
-import { evaluateCriteriaRelaxation, evaluatePlanQuality, formatPlanQualityReason, planQualityOutcome, repairableWarnings, type PlanQualityOutcome, type PlanQualityWarning, type PreviousOutputFeedback } from "./plan-quality.js";
+import { evaluateCriteriaRelaxation, evaluatePlanQuality, formatPlanQualityReason, planQualityOutcome, repairableWarnings, squeezed, type PlanQualityOutcome, type PlanQualityWarning, type PreviousOutputFeedback } from "./plan-quality.js";
+import { ACCEPTANCE_DEFECT_EVENT } from "@owl/shared/acceptance-defect";
 import { planQualitySettings } from "./plan-quality-settings.js";
 import {
   type PlanQualitySettings,
@@ -54,7 +56,7 @@ import { formatRuntimeFailure } from "./error-display.js";
 import { resolveMessageAttachments } from "./message-attachments.js";
 import { INSTRUCTION_REPLY_TEXT, type ReplanSummary } from "./instruction-reply-text.js";
 import { ownerGuidance } from "./owner-guidance.js";
-import { failedTaskBrief, pendingAcceptanceDefect, pendingExternalBlocker } from "./task-context.js";
+import { failedTaskBrief, ownerAnsweredAcceptanceDefect, pendingAcceptanceDefect, pendingExternalBlocker } from "./task-context.js";
 import { reportSummary, writeDependencyReport } from "./context-builder.js";
 import { clip } from "@owl/shared/small-helpers";
 import { DEFAULT_DEPENDENCY_SUMMARY_SETTINGS } from "@owl/shared/dependency-summary-settings";
@@ -70,7 +72,7 @@ import {
 import { rethrowUnlessRateLimited } from "./provider-pause-controller";
 import { QUARANTINE_FIX_TASK_PREFIX } from "./test-quarantine";
 import { UI_CHANGE_LEVELS, type BaseMergeConflict, type ManagerTrigger, type WorkerQuestion } from "@owl/shared";
-import { stripFullTestCriteria, isFullTestCriterion, acceptanceCriteriaProblems, isManagerCriterion, parseTaskNecessity, readStoredAcceptanceCriteria, readStoredTaskPlanContext, renderAcceptanceCriteria, renderTaskNecessity, type AcceptanceCriterion, type CriteriaRelaxation, type StoredAcceptanceCriterion, type TaskPlanContext } from "@owl/shared";
+import { stripFullTestCriteria, isFullTestCriterion, acceptanceCriteriaProblems, isManagerCriterion, parseTaskNecessity, readStoredAcceptanceCriteria, readStoredTaskPlanContext, renderAcceptanceCriteria, renderTaskNecessity, type AcceptanceCriterion, type CriteriaRelaxation, type OwnerNeeded, OWNER_NEEDED_CAUSES, type StoredAcceptanceCriterion, type TaskPlanContext } from "@owl/shared";
 import { type UiChange } from "@owl/shared/design-documents";
 import type {
   AgentRunResult,
@@ -341,6 +343,8 @@ export class ManagerOrchestrator {
     let removed = 0;
     // Owner-written criteria are still removed; the event keeps which Task lost which sentence so the Owner can trace it.
     const removedOwner: JsonObject[] = [];
+    // Task alias -> criterion id as the Manager wrote it -> id after renumbering, so moved_to keeps pointing at the same criterion.
+    const renumbered = new Map<string, ReadonlyMap<string, string>>();
     const stripped = items.map((item) => {
       if (item.acceptance_criteria === undefined) return item;
       for (const criterion of item.acceptance_criteria) {
@@ -348,9 +352,23 @@ export class ManagerOrchestrator {
       }
       const result = stripFullTestCriteria(item.acceptance_criteria);
       removed += result.removed;
-      return result.removed === 0 ? item : { ...item, acceptance_criteria: result.criteria, acceptance: result.acceptance };
+      if (result.removed === 0) return item;
+      const ids = new Map(item.acceptance_criteria.filter((criterion) => !isFullTestCriterion(criterion)).map((criterion, index) => [criterion.id, `AC${index + 1}`]));
+      for (const alias of [item.id, item.manager_task_id]) if (alias) renumbered.set(alias, ids);
+      return { ...item, acceptance_criteria: result.criteria, acceptance: result.acceptance };
     });
-    return { items: stripped, fullRun: removed > 0 || report.work_full_test_run === true, removedOwner };
+    const repointed = renumbered.size === 0 ? stripped : stripped.map((item) => item.auto_recovery?.criteria_relaxations === undefined ? item : {
+      ...item,
+      auto_recovery: {
+        ...item.auto_recovery,
+        criteria_relaxations: item.auto_recovery.criteria_relaxations.map((entry) => entry.moved_to === undefined ? entry : {
+          ...entry,
+          // A removed target reads as "" so the replan check hands it back instead of pointing at another criterion.
+          moved_to: entry.moved_to.map((ref) => renumbered.has(ref.task_id) ? { ...ref, criterion_id: renumbered.get(ref.task_id)!.get(ref.criterion_id) ?? "" } : ref),
+        }),
+      },
+    });
+    return { items: repointed, fullRun: removed > 0 || report.work_full_test_run === true, removedOwner };
   }
 
   /** The Owner whole-suite criteria Core removed so far, read back from the marks written by markFullTestRun. */
@@ -984,6 +1002,26 @@ export class ManagerOrchestrator {
     return this.host.db.get<{ summary: string | null }>("SELECT summary FROM works WHERE id = ?", workId)?.summary ?? null;
   }
 
+  /**
+   * Whether the Owner wrote `quote` in the current instruction, or in a Decision answer after `since`. Narrower than
+   * ownerQuoteTexts on purpose: the summary, old messages and Core's own request text cannot drop a criterion.
+   */
+  private ownerSaidSince(workId: string, requests: readonly OwnerRequestInput[], since: string, quote: string): boolean {
+    const texts: string[] = [];
+    for (const request of requests) if (request.kind === "instruction" || request.kind === "reopen") texts.push(request.text);
+    const leaves = (value: unknown): void => {
+      if (typeof value === "string") texts.push(value);
+      else if (typeof value === "object" && value !== null) Object.values(value).forEach(leaves);
+    };
+    if (requests.some((request) => request.kind === "decision")) {
+      for (const row of this.host.db.all<{ answer_json: string }>(
+        "SELECT a.answer_json AS answer_json FROM decision_answers a JOIN decisions d ON d.id = a.decision_id WHERE d.work_id = ? AND a.received_at > ?",
+        workId, since,
+      )) leaves(JSON.parse(row.answer_json));
+    }
+    return texts.some((text) => squeezed(text).includes(squeezed(quote)));
+  }
+
   ownerQuoteTexts(workId: string, ownerReplan: OwnerReplanRequest | null): string[] {
     const texts: string[] = [];
     const summary = this.host.db.get<{ summary: string | null }>("SELECT summary FROM works WHERE id = ?", workId)?.summary;
@@ -1283,6 +1321,11 @@ export class ManagerOrchestrator {
             ...failedTaskIds,
           )
         : [];
+    const automatic = ownerReplanKind === null || ownerReplanKind === "auto_conflict" || ownerReplanKind === "auto_final";
+    const defective = new Set(failedRows.filter((task) => pendingAcceptanceDefect(this.host.db, task.id)).map((task) => task.id));
+    // current_plan carries no criteria, so without these the Manager cannot keep what an earlier repair moved.
+    const relaxations = criteriaRelaxationsOfWork(this.host.db, workId);
+    const unfinishedMove = relaxations.some((entry) => ((entry.moved_to ?? []) as JsonObject[]).some((target) => target.status !== "completed" && target.status !== "cancelled"));
     return {
       invocation_id: createUlid(),
       work_id: workId,
@@ -1302,8 +1345,11 @@ export class ManagerOrchestrator {
         tasks: failedRows.map((task) => managerTaskView(task, this.taskDependencyIds(task.id))),
         failed_tasks: failedRows.flatMap((task) => {
           const brief = failedTaskBrief(this.host.db, task.id);
-          return brief === null ? [] : [{ ...brief, ...storedVerificationSpec(task) }];
+          if (brief === null) return [];
+          const answered = defective.has(task.id) ? { defect_owner_answered: !automatic && ownerAnsweredAcceptanceDefect(this.host.db, task.id) } : {};
+          return [{ ...brief, ...storedVerificationSpec(task), ...answered }];
         }),
+        ...(defective.size > 0 || unfinishedMove ? { criteria_relaxations: relaxations } : {}),
         // The whole current plan, so the Manager can tell which ids already
         // exist and which Tasks already completed.
         current_plan: this.planOverview(workId),
@@ -1572,7 +1618,43 @@ export class ManagerOrchestrator {
           ? new Map(this.host.db.all<{ id: string; type: string }>(`SELECT id, type FROM tasks WHERE id IN (${readyIds.map(() => "?").join(",")})`, ...readyIds).map((row) => [row.id, row.type] as const))
           : undefined;
         const automaticReplan = ownerReplan === null || ownerReplan.kind === "auto_conflict" || ownerReplan.kind === "auto_final";
-        const validated = validateReplan(items, snapshot, failedTaskIds, { actions: taskActions, allowOpen: ownerReplan !== null, revisable, acceptanceRevisionRequired, acceptanceDefects, differentApproachRequired, currentCriteria, automatic: automaticReplan, qualitySettings: quality });
+        const unansweredDefectTaskIds = new Set([...acceptanceDefects.keys()].filter((id) => automaticReplan || !ownerAnsweredAcceptanceDefect(this.host.db, id)));
+        const movedCriteria = movedCriteriaOfWork(this.host.db, workId);
+        const requests = ownerReplan === null ? [] : ownerRequestsOf(ownerReplan);
+        // Before the plan checks: when only the Owner can settle a criterion, no plan is applied, so none is checked.
+        const reported = readOwnerNeeded(current.report.owner_needed, snapshot);
+        const needed: typeof reported[number][] = [];
+        const refused: typeof reported[number][] = [];
+        const ownerDecided = new Map<string, string>();
+        for (const entry of reported) {
+          const row = this.host.db.get<{ acceptance: string; acceptance_criteria_json: string | null }>("SELECT acceptance, acceptance_criteria_json FROM tasks WHERE id = ?", entry.task_id);
+          const stored = row ? readStoredAcceptanceCriteria(row.acceptance_criteria_json, row.acceptance) : [];
+          const unanswered = unansweredDefectTaskIds.has(entry.task_id) && namedCriteria(stored, acceptanceDefects.get(entry.task_id) ?? [])
+            .some(({ criterion }) => criterion.id === entry.criterion_id && !isManagerCriterion(criterion));
+          if (entry.owner_quote === "") {
+            (unanswered && entry.detail.trim() !== "" ? needed : refused).push(entry);
+            continue;
+          }
+          const since = unanswered
+            ? this.host.db.get<{ created_at: string }>("SELECT created_at FROM events WHERE type = ? AND task_id = ? ORDER BY sequence DESC LIMIT 1", ACCEPTANCE_DEFECT_EVENT, entry.task_id)?.created_at
+            : movedCriteria.find((moved) => moved.task_id === entry.task_id && moved.criterion_id === entry.criterion_id)?.moved_at;
+          if (since !== undefined && this.ownerSaidSince(workId, requests, since, entry.owner_quote)) ownerDecided.set(criterionKey(entry.task_id, entry.criterion_id), entry.owner_quote);
+          else refused.push(entry);
+        }
+        if (refused.length > 0) {
+          return { errors: refused.map((entry) => `owner_needed for Task ${entry.task_id} criterion ${entry.criterion_id || "-"} is not accepted. To ask the Owner: name an Owner criterion of a failed Task whose acceptance defect the Owner has not answered, give detail, and leave owner_quote "". To use what the Owner already said: name such a criterion or a moved one, and copy into owner_quote words from the Owner's current instruction or from an answer given since then. Otherwise repair the Task.`) };
+        }
+        if (needed.length > 0) {
+          await this.host.writeLane.transact((transaction) => openCriteriaOwnerDecisionInTransaction(transaction, { workId, basePlanRevision: snapshot.plan_revision ?? 0, needed, now: utcNow() }));
+          if (this.host.started) await this.host.announceCoreDecisions(workId);
+          // Other failed Tasks and a queued Owner request are taken up by the next call.
+          exitValue = "requeue";
+          return null;
+        }
+        const previousSummaries = requests.flatMap((request) =>
+          request.kind === "work_update" && request.changed_fields.includes("summary") && request.previous_summary !== null ? [request.previous_summary] : []);
+        const summaryRewrite = previousSummaries.length === 0 ? undefined : { previous: previousSummaries, current: this.workSummaryText(workId) ?? "" };
+        const validated = validateReplan(items, snapshot, failedTaskIds, { actions: taskActions, allowOpen: ownerReplan !== null, revisable, acceptanceRevisionRequired, acceptanceDefects, differentApproachRequired, currentCriteria, automatic: automaticReplan, unansweredDefectTaskIds, movedCriteria, ownerDecided, summaryRewrite, qualitySettings: quality });
         if (isPlanRejection(validated)) return { errors: validated.errors };
         let prerequisites: ReadonlyMap<string, PrerequisiteSpec> = new Map();
         if (validated.waits.size > 0) {
@@ -2871,6 +2953,19 @@ export function planParseFeedback(error: unknown): PreviousOutputFeedback | null
   return { kind: "fields_missing", errors: [`${where}${error.message}`], warnings: [] };
 }
 
+/** The report's owner_needed, with a Task named by its Manager id turned into its Task id. */
+function readOwnerNeeded(value: unknown, snapshot: ReplanSnapshot): OwnerNeeded[] {
+  if (!Array.isArray(value)) return [];
+  const text = (field: unknown): string => typeof field === "string" ? field : "";
+  return value.filter((entry): entry is Record<string, unknown> => typeof entry === "object" && entry !== null).map((entry) => ({
+    task_id: snapshot.tasks.find((task) => task.id === entry.task_id || task.manager_task_id === entry.task_id)?.id ?? text(entry.task_id),
+    criterion_id: text(entry.criterion_id),
+    cause: OWNER_NEEDED_CAUSES.find((cause) => cause === entry.cause) ?? "wish_lost",
+    detail: text(entry.detail),
+    owner_quote: text(entry.owner_quote).trim(),
+  }));
+}
+
 /** auto_recovery.criteria_relaxations as the Manager wrote them; absent or null reads as none. A missing reason or keeps reads as "" so evaluateCriteriaRelaxation can hand it back to the Manager instead of failing the replan. */
 export function parseCriteriaRelaxations(value: unknown, taskId: string, workId: string): CriteriaRelaxation[] {
   if (value === undefined || value === null) return [];
@@ -2880,7 +2975,11 @@ export function parseCriteriaRelaxations(value: unknown, taskId: string, workId:
   if (!Array.isArray(list) || list.some((entry) => !isRecord(entry) || !text(entry.criterion_id))) {
     throw validationError("The Manager plan Task auto_recovery.criteria_relaxations must be a list of criterion_id, reason and keeps.", { work_id: workId, task_id: taskId }, { code: "manager.auto_recovery_list_invalid", values: { field: "auto_recovery.criteria_relaxations", work_id: workId, task_id: taskId, shape: "criterion_id, reason, keeps" } });
   }
-  return list.map((entry) => ({ criterion_id: String(entry.criterion_id), reason: text(entry.reason) ? entry.reason : "", keeps: text(entry.keeps) ? entry.keeps : "" }));
+  return list.map((entry) => {
+    const movedTo = (Array.isArray(entry.moved_to) ? entry.moved_to : []).filter(isRecord)
+      .map((ref: Record<string, unknown>) => ({ task_id: text(ref.task_id) ? ref.task_id : "", criterion_id: text(ref.criterion_id) ? ref.criterion_id : "" }));
+    return { criterion_id: String(entry.criterion_id), reason: text(entry.reason) ? entry.reason : "", keeps: text(entry.keeps) ? entry.keeps : "", ...(movedTo.length === 0 ? {} : { moved_to: movedTo }) };
+  });
 }
 
 /** auto_recovery.criterion_checks and rule_applicability as the Manager wrote them (partial_repeated); absent or null reads as none. */

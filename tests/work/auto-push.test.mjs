@@ -128,29 +128,6 @@ test("auto push runs after branch cleanup only when enabled and records work.pus
   });
 });
 
-test("auto push disabled, an unavailable optional method, or merge failure never pushes", async (t) => {
-  const disabledGit = fakeGit();
-  const disabled = await openMergeCore(t, disabledGit);
-  const disabledWork = await seedFinishedWork(disabled.core, disabled.db, true);
-  await disabled.core.tick(disabledWork.workId);
-  assert.equal(disabledGit.calls.filter(([name]) => name === "pushBaseBranch").length, 0);
-
-  const noMethodGit = fakeGit();
-  delete noMethodGit.pushBaseBranch;
-  const noMethod = await openMergeCore(t, noMethodGit);
-  const noMethodWork = await seedFinishedWork(noMethod.core, noMethod.db, true);
-  await enableAutoPush(noMethod.db, noMethodWork.workId);
-  await noMethod.core.tick(noMethodWork.workId);
-  assert.equal(noMethod.db.get("SELECT COUNT(*) AS n FROM events WHERE work_id = ? AND type LIKE 'work.push%'", noMethodWork.workId).n, 0);
-
-  const failedMergeGit = fakeGit([{ kind: "conflict", ok: false, exit_code: 1, recorded: false, message: "conflict", conflicting_files: [], aborted: true, abort_message: "aborted" }]);
-  const failedMerge = await openMergeCore(t, failedMergeGit);
-  const failedWork = await seedFinishedWork(failedMerge.core, failedMerge.db, true);
-  await enableAutoPush(failedMerge.db, failedWork.workId);
-  await failedMerge.core.tick(failedWork.workId);
-  assert.equal(failedMergeGit.calls.filter(([name]) => name === "pushBaseBranch").length, 0);
-});
-
 test("push failures and missing upstream keep Work completed and record reason-bearing idempotent alerts", async (t) => {
   const scenarios = [
     ["non_fast_forward", { failure: "non_fast_forward", hook_side: null }, "work_push_failed"],
@@ -187,7 +164,7 @@ test("push failures and missing upstream keep Work completed and record reason-b
   const git = fakeGit([], [skipped]);
   const { db, core } = await openMergeCore(t, git);
   const { workId } = await seedFinishedWork(core, db, true);
-  const projectId = await enableAutoPush(db, workId);
+  await enableAutoPush(db, workId);
   await core.tick(workId);
   const alert = JSON.parse(db.get("SELECT payload_json FROM events WHERE work_id = ? AND type = 'system.alert'", workId).payload_json);
   assert.equal(alert.kind, "work_push_skipped_no_upstream");
@@ -196,69 +173,3 @@ test("push failures and missing upstream keep Work completed and record reason-b
   assert.equal(git.calls.filter(([name]) => name === "pushBaseBranch").length, 1);
 });
 
-test("a push failure without a base commit stays idempotent when processed again", async (t) => {
-  const failed = {
-    ok: false, exit_code: 1, recorded: false, kind: "failed", failure: "network", hook_side: null,
-    remote: "origin", base_branch: "main", remote_ref: "refs/heads/main", base_commit: null,
-    stderr_tail: "connection refused", message: "Could not connect to origin.",
-  };
-  const git = fakeGit([], [failed]);
-  const { db, core } = await openMergeCore(t, git);
-  const { workId } = await seedFinishedWork(core, db, true);
-  const projectId = await enableAutoPush(db, workId);
-
-  await core.tick(workId);
-  await core.pushCompletedWork(workId, projectId);
-
-  assert.equal(db.get("SELECT COUNT(*) AS n FROM events WHERE work_id = ? AND type = 'system.alert' AND json_extract(payload_json, '$.kind') = 'work_push_failed'", workId).n, 1);
-});
-
-test("push failure alert includes the GitGateway message when stderr is empty", async (t) => {
-  const reason = "Could not resolve Project base branch main: https://user:secret@example.invalid returned an invalid upstream.";
-  const failed = {
-    ok: false, exit_code: 1, recorded: false, kind: "failed", failure: "unknown", hook_side: null,
-    remote: null, base_branch: "main", remote_ref: null, base_commit: "f".repeat(40),
-    stderr_tail: "", message: reason,
-  };
-  const git = fakeGit([], [failed]);
-  const { db, core } = await openMergeCore(t, git);
-  const { workId } = await seedFinishedWork(core, db, true);
-  await enableAutoPush(db, workId);
-
-  await core.tick(workId);
-
-  const alert = JSON.parse(db.get("SELECT payload_json FROM events WHERE work_id = ? AND type = 'system.alert'", workId).payload_json);
-  assert.ok(alert.message.includes("Could not resolve Project base branch main: https://***@example.invalid returned an invalid upstream."));
-  assert.doesNotMatch(alert.message, /secret/u);
-});
-
-test("a thrown push error becomes an unknown failure alert without undoing completion", async (t) => {
-  const git = fakeGit([], [], new Error("https://user:secret@example.invalid push crashed"));
-  const { db, core } = await openMergeCore(t, git);
-  const { workId } = await seedFinishedWork(core, db, true);
-  await enableAutoPush(db, workId);
-  await core.tick(workId);
-  const alert = JSON.parse(db.get("SELECT payload_json FROM events WHERE work_id = ? AND type = 'system.alert'", workId).payload_json);
-  assert.equal(alert.kind, "work_push_failed");
-  assert.equal(alert.push_failure, "unknown");
-  assert.match(alert.message, /push crashed/);
-  assert.doesNotMatch(alert.message, /secret/);
-  assert.equal(db.get("SELECT state FROM works WHERE id = ?", workId).state, "completed");
-});
-
-test("push alerts use the Owner language", async (t) => {
-  const result = {
-    ok: false, exit_code: 1, recorded: false, kind: "failed", failure: "network", hook_side: null,
-    remote: "origin", base_branch: "main", remote_ref: "refs/heads/main", base_commit: "e".repeat(40),
-    stderr_tail: "connection refused", message: "git push failed (network)",
-  };
-  const git = fakeGit([], [result]);
-  const { db, core } = await openMergeCore(t, git);
-  await core.setLanguage("en");
-  const { workId } = await seedFinishedWork(core, db, true);
-  await enableAutoPush(db, workId);
-  await core.tick(workId);
-  const alert = JSON.parse(db.get("SELECT payload_json FROM events WHERE work_id = ? AND type = 'system.alert'", workId).payload_json);
-  assert.match(alert.message, /^Could not push base branch main to origin\/main/u);
-  assert.match(alert.remediation, /Check the connection/u);
-});

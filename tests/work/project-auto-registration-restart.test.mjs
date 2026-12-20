@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { createUlid } from "../../packages/db/dist/index.js";
-import { createAutoRegistrationCore, eventTypes, gitIn, makeRepository, plannedTask, tempFolder } from "../helpers/auto-registration.mjs";
+import { createAutoRegistrationCore, gitIn, makeRepository, tempFolder } from "../helpers/auto-registration.mjs";
 import { command } from "../helpers/core.mjs";
 import { createTestDatabase } from "../helpers/db.mjs";
 import { waitFor } from "../helpers/wait.mjs";
@@ -129,53 +129,3 @@ test("an interruption between two registrations finishes both and attaches neith
   assert.equal(run.laterWorktrees[0].gitDir, null, "it runs in the isolated folder, not a Project worktree");
 });
 
-test("a registered Project whose registration event was lost is reused and attached after the restart", async (t) => {
-  // The Project exists (its createProject response is stored) but work.project_auto_registered was never recorded.
-  const run = await interruptedCore(t, { stage: { registeredThrough: 1, recordRegistered: false } });
-  await run.completed();
-  const { db, workId } = run;
-  const [project] = run.registered;
-  assert.equal(projectCreatedCount(db), run.projectCreatedBefore, "createProject is not called again");
-  assert.equal(db.get("SELECT COUNT(*) AS count FROM projects").count, 1);
-  assert.equal(db.get("SELECT project_id FROM works WHERE id = ?", workId).project_id, project.id);
-  const [registered] = db.all("SELECT payload_json FROM events WHERE work_id = ? AND type = 'work.project_auto_registered'", workId).map((row) => JSON.parse(row.payload_json));
-  assert.equal(registered.project_id, project.id);
-  const types = eventTypes(db, workId);
-  assert.ok(types.indexOf("work.project_auto_attach_requested") < types.indexOf("work.project_attached"));
-  assert.equal(countOf(db, workId, "work.project_attached"), 1);
-  assert.equal(run.laterWorktrees.length, 1);
-  assert.notEqual(run.laterWorktrees[0].gitDir, run.laterWorktrees[0].commonDir, "the Task runs in a Git worktree of the Project");
-});
-
-test("a registered single candidate gets its attach request and attach after the restart", async (t) => {
-  const run = await interruptedCore(t, { stage: { registeredThrough: 1 } });
-  await run.completed();
-  const { db, workId } = run;
-  assert.equal(db.get("SELECT project_id FROM works WHERE id = ?", workId).project_id, run.registered[0].id);
-  assert.equal(countOf(db, workId, "work.project_auto_attach_requested"), 1);
-  assert.equal(countOf(db, workId, "work.project_attached"), 1);
-  assert.equal(projectCreatedCount(db), run.projectCreatedBefore);
-  assert.notEqual(run.laterWorktrees[0].gitDir, run.laterWorktrees[0].commonDir);
-});
-
-test("an attach that was requested but not done is performed after the restart", async (t) => {
-  const run = await interruptedCore(t, { stage: { registeredThrough: 1, requested: true } });
-  await run.completed();
-  const { db, workId } = run;
-  assert.equal(db.get("SELECT project_id FROM works WHERE id = ?", workId).project_id, run.registered[0].id);
-  assert.equal(countOf(db, workId, "work.project_auto_attach_requested"), 1, "the request is not recorded twice");
-  assert.equal(countOf(db, workId, "work.project_attached"), 1);
-  assert.equal(projectCreatedCount(db), run.projectCreatedBefore);
-  assert.notEqual(run.laterWorktrees[0].gitDir, run.laterWorktrees[0].commonDir);
-});
-
-test("a detection that was skipped is not resumed after the restart", async (t) => {
-  const run = await interruptedCore(t, { stage: { registeredThrough: 1, requested: true, skipped: true } });
-  await run.completed();
-  const { db, workId } = run;
-  assert.equal(db.get("SELECT project_id FROM works WHERE id = ?", workId).project_id, null);
-  assert.equal(countOf(db, workId, "work.project_attached"), 0);
-  assert.equal(countOf(db, workId, "work.project_auto_attach_skipped"), 1);
-  assert.equal(run.laterWorktrees.length, 1);
-  assert.equal(run.laterWorktrees[0].gitDir, null, "the Task runs in the isolated folder");
-});

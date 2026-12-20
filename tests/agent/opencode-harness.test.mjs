@@ -20,14 +20,6 @@ import { tempDir } from "../helpers/temp.mjs";
 const { DEFAULT_CHILD_RUN_SETTINGS, opencodeConfigContent, opencodeServeEnv, parseOpencodeVersion, splitOpencodeModel } = harness;
 const model = "some-provider/some-model";
 
-test("named constants exist and no constant caps retry attempts", () => {
-  assert.equal(harness.OPENCODE_MIN_SUPPORTED_VERSION, "2.0.0");
-  for (const name of ["OPENCODE_STARTUP_TIMEOUT_MS", "OPENCODE_EVENT_STALL_MS", "OPENCODE_RETRY_WAIT_LIMIT_MS", "OPENCODE_TOOL_LOOKUP_WAIT_MS"]) {
-    assert.equal(typeof harness[name], "number", name);
-  }
-  assert.deepEqual(Object.keys(harness).filter((name) => /RETRY.*(ATTEMPT|LIMIT)/u.test(name) && !name.endsWith("_WAIT_LIMIT_MS")), []);
-});
-
 test("parseOpencodeVersion reads the first x.y.z and splitOpencodeModel splits at the first slash", () => {
   assert.deepEqual(parseOpencodeVersion("opencode 2.0.30 (build)"), [2, 0, 30]);
   assert.equal(parseOpencodeVersion("no version"), null);

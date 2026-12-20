@@ -6,6 +6,7 @@ import {
   type FinalReportSections,
 } from "@owl/shared/final-report";
 import { readStoredAcceptanceCriteria } from "@owl/shared/acceptance-criteria";
+import { owlDecisionLines } from "./auto-recovery";
 import { goalShortfallsOfWork } from "./goal-shortfalls";
 import type { CoreDatabase, CoreWriteLaneTransaction } from "./types";
 
@@ -68,10 +69,13 @@ export class FinalReporter {
       let timer: NodeJS.Timeout | undefined;
       const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => { controller.abort(); reject(new Error("timeout")); }, timeoutMs); });
       const report = await Promise.race([this.produce(runner.runFinalReport.bind(runner), first, controller.signal, Date.now() + timeoutMs), timeout]).finally(() => clearTimeout(timer));
+      // Appended after the model and the checks, so the lines are neither left out nor reworded.
+      const decisions = owlDecisionLines(db, workId, first.language);
+      const summary = decisions.length === 0 ? report.summary : [report.summary, "", ...decisions].join("\n");
       await this.deps.writeLane.transact((transaction) => {
         transaction.run(
           "INSERT OR IGNORE INTO work_final_reports (work_id, summary, test_results, issues, created_at) VALUES (?, ?, ?, ?, ?)",
-          workId, report.summary, report.test_results, report.issues, new Date().toISOString(),
+          workId, summary, report.test_results, report.issues, new Date().toISOString(),
         );
       });
     } catch (error) {

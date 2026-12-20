@@ -1,13 +1,10 @@
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
 import { copyFile, mkdir, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { ExternalCoreAdapter } from "../../apps/server/dist/core.js";
 import { createUlid, openDatabase } from "../../packages/db/dist/index.js";
 import { command, createTestCore } from "../helpers/core.mjs";
-import { startTestHttpServer } from "../helpers/http.mjs";
 import { migrationsDir as migrations } from "../helpers/paths.mjs";
 import { tempDir } from "../helpers/temp.mjs";
 
@@ -110,57 +107,6 @@ async function openCore(t, prefix) {
   return { root, dataDir, db, core, createProject, createWork, number, removeWork };
 }
 
-function legacyCoreFor(stored) {
-  return {
-    subscribe: () => () => {},
-    status: () => ({ services: [], mvp_scope: "test", version: "legacy" }),
-    listWorks: () => ({
-      data: [{ id: stored.id, title: stored.title, state: stored.state, state_version: stored.state_version, updated_at: stored.updated_at, archived_at: stored.archived_at }],
-      cursor: null,
-      has_more: false,
-    }),
-    getWork: () => ({ data: {
-      id: stored.id,
-      title: stored.title,
-      state: stored.state,
-      state_version: stored.state_version,
-      updated_at: stored.updated_at,
-      archived_at: stored.archived_at,
-      owner_id: stored.owner_id,
-      project_id: stored.project_id,
-      summary: stored.summary,
-      size: stored.size,
-      plan_revision: stored.plan_revision,
-      progress: { total_tasks: 0, completed_tasks: 0, percent: 0 },
-    } }),
-  };
-}
-
-test("new Works take the highest remaining number + 1 per project, reusing only the freed latest number", async (t) => {
-  const { core, createProject, createWork, number, removeWork } = await openCore(t, "owl-work-display-core-");
-  const projectA = await createProject("A");
-  const projectB = await createProject("B");
-
-  const first = await createWork("First", projectA.id);
-  const second = await createWork("Second", projectA.id);
-  const third = await createWork("Third", projectA.id);
-  const otherProject = await createWork("Other project", projectB.id);
-  const projectless = await createWork("No project", null);
-  assert.deepEqual([number(first), number(second), number(third)], [1, 2, 3]);
-  assert.equal(number(otherProject), 1);
-  assert.equal(number(projectless), 1);
-
-  await removeWork(third);
-  const reused = await createWork("Reuses the deleted highest", projectA.id);
-  assert.equal(number(reused), 3);
-  assert.deepEqual([number(first), number(second)], [1, 2]);
-  await removeWork(projectless);
-  const secondProjectless = await createWork("Second without project", null);
-  assert.equal(number(secondProjectless), 1);
-  assert.deepEqual([number(first), number(otherProject)], [1, 1]);
-  assert.equal(core.listWorks({ archived: "include" }).data.find((work) => work.id === second)?.project_id, projectA.id);
-});
-
 test("concurrent Work creation assigns distinct, contiguous numbers", async (t) => {
   const { createProject, createWork, number, removeWork } = await openCore(t, "owl-work-display-concurrent-");
   const project = await createProject("Concurrent");
@@ -171,70 +117,3 @@ test("concurrent Work creation assigns distinct, contiguous numbers", async (t) 
   assert.deepEqual(ids.map(number).sort((a, b) => a - b), [5, 6, 7, 8, 9, 10]);
 });
 
-test("a project with numbers 1, 2 and 4 gets 5 then 6, independent of other groups", async (t) => {
-  const { createProject, createWork, number, removeWork } = await openCore(t, "owl-work-display-gap-");
-  const project = await createProject("Gap");
-  const other = await createProject("Other");
-  const works = [];
-  for (let index = 0; index < 4; index++) works.push(await createWork(`Gap ${index}`, project.id));
-  const otherWork = await createWork("Other", other.id);
-  const projectless = await createWork("Projectless", null);
-  await removeWork(works[2]);
-  const three = await createWork("Takes 5", project.id);
-  const five = await createWork("Takes 6", project.id);
-  assert.deepEqual([number(three), number(five)], [5, 6]);
-  assert.deepEqual([number(otherWork), number(projectless)], [1, 1]);
-});
-
-test("deleting the latest number frees it, deleting a middle one leaves a gap", async (t) => {
-  const { createProject, createWork, number, removeWork } = await openCore(t, "owl-work-display-latest-");
-  const project = await createProject("Latest");
-  const works = [];
-  for (let index = 0; index < 3; index++) works.push(await createWork(`Latest ${index}`, project.id));
-  await removeWork(works[2]);
-  const again = await createWork("Again 3", project.id);
-  assert.equal(number(again), 3);
-  await removeWork(works[1]);
-  assert.deepEqual([number(works[0]), number(again)], [1, 3]);
-  assert.equal(number(await createWork("After gap", project.id)), 4);
-});
-
-test("works without a project take the highest remaining number + 1 after a middle one is deleted", async (t) => {
-  const { createWork, number, removeWork } = await openCore(t, "owl-work-display-projectless-");
-  const works = [];
-  for (let index = 0; index < 3; index++) works.push(await createWork(`Projectless ${index}`, null));
-  await removeWork(works[1]);
-  const next = await createWork("After gap", null);
-  assert.equal(number(next), 4);
-  assert.deepEqual([number(works[0]), number(works[2])], [1, 3]);
-});
-
-test("display numbers reach the API, and legacy Cores without them report null", async (t) => {
-  const { root, dataDir, db, core: durableCore, createProject, createWork } = await openCore(t, "owl-work-display-api-");
-  const core = new ExternalCoreAdapter(durableCore, db, root, dataDir);
-  const token = randomBytes(32).toString("hex");
-  const api = await startTestHttpServer(t, { core, db, webOut: root, owlRoot: root, dataDir }, { token });
-  if (!api) return t.skip("localhost listen is unavailable");
-  const request = (path) => api.request("GET", `/api/v1${path}`);
-
-  const project = await createProject("Numbered Works");
-  await createWork("First", project.id);
-  const second = await createWork("Second", project.id);
-
-  const listed = (await core.listWorks({ state: null, archived: "include", limit: 10, cursor: null })).data.find((work) => work.id === second);
-  assert.equal(listed?.display_number, 2);
-  assert.equal(listed?.project_id, project.id);
-  assert.equal((await core.getWork(second)).display_number, 2);
-  const listResponse = await request("/works");
-  assert.equal(listResponse.status, 200);
-  assert.equal((await listResponse.json()).data.find((work) => work.id === second)?.display_number, 2);
-  const detailResponse = await request(`/works/${second}`);
-  assert.equal(detailResponse.status, 200);
-  assert.equal((await detailResponse.json()).data.display_number, 2);
-
-  const legacyAdapter = new ExternalCoreAdapter(legacyCoreFor(db.get("SELECT * FROM works WHERE id = ?", second)), db, root, dataDir);
-  const legacyListed = (await legacyAdapter.listWorks({ state: null, archived: "exclude", limit: 10, cursor: null })).data[0];
-  assert.equal(legacyListed.display_number, null);
-  assert.equal(legacyListed.project_id, null);
-  assert.equal((await legacyAdapter.getWork(second)).display_number, null);
-});

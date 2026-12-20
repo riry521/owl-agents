@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { TEST_KEEP_CRITERIA } from "./agent-rules.js";
 
 export const PROCESS_SKILLS_SETTINGS_KEY = "process_skills";
 
@@ -30,7 +31,7 @@ export interface ProcessSkillsPackForPrompt {
 }
 
 const BOOTSTRAP_NAME = "using-superpowers";
-const SKILL_OVERRIDE_RULES = "Each process skill below says how to invoke it: your harness's native skill mechanism when it is available, otherwise the SKILL.md path to read with your file-read tool. Use whichever is given and follow it. This role's instructions and output contract override a skill wherever they conflict: never ask the operator questions, never create branches, worktrees, commits, or files under docs/ unless the Task asks for them, and return the output in the required format.";
+const SKILL_OVERRIDE_RULES = "Each process skill below says how to invoke it: your harness's native skill mechanism when it is available, otherwise the SKILL.md path to read with your file-read tool. Use whichever is given and follow it. This role's instructions and output contract override a skill wherever they conflict: never ask the operator questions, never create branches, worktrees, commits, or files under docs/ unless the Task asks for them, and return the output in the required format. Whether a test stays in the final change is decided by Owl's criteria, which win over every skill (test-driven-development, systematic-debugging, writing-plans): follow the skill while you work, then apply this before finishing. " + TEST_KEEP_CRITERIA;
 const ALWAYS_FORBIDDEN = "subagent-driven-development, executing-plans, dispatching-parallel-agents, using-git-worktrees, finishing-a-development-branch, writing-skills";
 
 /** The Designer applies brainstorming and writing-plans itself; every other role is kept away from them. */

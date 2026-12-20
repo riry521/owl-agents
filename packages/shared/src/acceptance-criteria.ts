@@ -64,12 +64,35 @@ export interface CriterionOrigin {
   readonly quote?: string;
 }
 
-/** The Manager's record of one criterion it loosened in an automatic replan; keeps names what is still checked. */
+/** A criterion of another Task that received part of a criterion. */
+export interface CriterionRef {
+  readonly task_id: string;
+  readonly criterion_id: string;
+}
+
+/** The Manager's record of one criterion it changed in a replan; keeps names what is still checked. */
 export interface CriteriaRelaxation {
   readonly criterion_id: string;
   readonly reason: string;
   readonly keeps: string;
+  /** Where the part this Task cannot prove went: criteria of Tasks added in the same plan. Absent reads as []. */
+  readonly moved_to?: readonly CriterionRef[];
 }
+
+export const OWNER_NEEDED_CAUSES = ["wish_lost", "cost", "irreversible", "owner_work", "ambiguous"] as const;
+
+/** A replan's question to the Owner about one criterion of a Task with an acceptance defect. */
+export interface OwnerNeeded {
+  readonly task_id: string;
+  readonly criterion_id: string;
+  readonly cause: (typeof OWNER_NEEDED_CAUSES)[number];
+  readonly detail: string;
+  /** The Owner's own words that already decided it; "" when the Owner has not. */
+  readonly owner_quote: string;
+}
+
+/** How a criteria.relaxed record changed the criterion; when several apply, the first of later_task, check, depends_on. */
+export type CriteriaRelaxationMethod = "check" | "depends_on" | "later_task" | "carried" | "dropped_by_owner";
 
 /** One acceptance criterion as the Manager writes it: one field per fact. */
 export interface AcceptanceCriterion {
@@ -91,6 +114,8 @@ export interface AcceptanceCriterion {
   readonly origin?: CriterionOrigin;
   /** Absent on criteria stored before it existed and when an output leaves it out; those read as required. */
   readonly requirement?: CriterionRequirement;
+  /** The state outside the Task (a live service, another Work, a person's answer, a tool the sandbox lacks) the verdict depends on; "" or absent when commands in the Task decide it. */
+  readonly outside_state?: string;
 }
 
 /** A stored criterion; a Task planned with a free-text acceptance reads as one legacy criterion with unknown weight. */
@@ -100,7 +125,7 @@ export interface StoredAcceptanceCriterion extends Omit<AcceptanceCriterion, "ch
 }
 
 const TEXT_FIELDS = ["text", "check", "serves", "if_omitted"] as const;
-const KEYS: readonly string[] = ["id", ...TEXT_FIELDS, "check_weight", "weight_reason", "kind", "origin", "requirement"];
+const KEYS: readonly string[] = ["id", ...TEXT_FIELDS, "check_weight", "weight_reason", "kind", "origin", "requirement", "outside_state"];
 const ORIGIN_KEYS: readonly string[] = ["kind", "source", "quote"];
 
 function validOrigin(value: unknown): boolean {
@@ -132,6 +157,7 @@ export function acceptanceCriteriaProblems(value: unknown, requireKind = false):
     if ((requireKind || entry.kind !== undefined) && !(CRITERION_KINDS as readonly unknown[]).includes(entry.kind)) problems.push(`${at}.kind`);
     if (typeof entry.weight_reason !== "string" || (entry.check_weight === "heavy" && entry.weight_reason.trim() === "")) problems.push(`${at}.weight_reason`);
     if (entry.requirement !== undefined && !(CRITERION_REQUIREMENTS as readonly unknown[]).includes(entry.requirement)) problems.push(`${at}.requirement`);
+    if (entry.outside_state !== undefined && typeof entry.outside_state !== "string") problems.push(`${at}.outside_state`);
     if (entry.origin !== undefined && !validOrigin(entry.origin)) problems.push(`${at}.origin`);
     for (const key of Object.keys(entry)) if (!KEYS.includes(key)) problems.push(`${at}.${key}`);
   });

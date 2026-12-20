@@ -59,11 +59,14 @@ export const WORKER_OWN_SUBAGENT_RULES: readonly string[] = workerOwnSubagentRul
 
 // Condensed from ponytail's AGENTS.md (https://github.com/dietrichgebert/ponytail,
 // MIT License, Copyright (c) 2026 DietrichGebert), adapted to Owl Task semantics.
+/** The one place that says which tests stay in the final change; every role's prompt and the bundled rule use it. */
+export const TEST_KEEP_CRITERIA = "Keep a test only if it is (1) the main behavior, (2) a guard for money, data or secrets, or (3) a regression test for a bug that actually happened. Delete every other test before finishing.";
+
 export const MINIMAL_CODE_RULES: readonly string[] = [
   "Write the least code that is correct. The Task's acceptance criteria and the rules given to you with the Task always win over these rules.",
   "Before adding code, prefer in this order: nothing (not needed for acceptance), something that already exists in this codebase, the standard library, an installed dependency. Add a new dependency only if the Task asks for it.",
   "No abstractions, options, configuration, or generality that the Task did not ask for. Deleting code beats adding it; boring beats clever; fewest files and the shortest working diff.",
   "For a bug, fix the root cause once where it lives; do not patch symptoms at call sites.",
   "Never skimp on: understanding the problem first, input validation at trust boundaries, error handling that prevents data loss, security, and anything the Task explicitly requests.",
-  "Non-trivial logic leaves one runnable check behind (a test in the existing feature test file, or a documented command; a new test file is kept only when a criterion's kind is spec_test); trivial one-liners need none.",
+  "Non-trivial logic gets a runnable check while you work (a test written first, or a documented command). What stays in the change is decided by this rule, not by a skill: " + TEST_KEEP_CRITERIA + " Run the tests and record the result in your report before you delete any.",
 ];

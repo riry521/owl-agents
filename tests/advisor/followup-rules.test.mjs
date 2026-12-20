@@ -78,12 +78,13 @@ test("approval follows the kind; send_work_instruction only with reopen true", (
   assert.equal(judgeAdvisorFailure("update_work", "version_conflict", true).approval, true);
 });
 
-test("a prototype key as action type is never found in the tables", () => {
+test("target keys follow the kind, and a prototype key is never found in the tables", () => {
+{ // a prototype key as action type is never found in the tables
   assert.deepEqual(judge("toString", "invalid_payload"), { status: "failed", code: "invalid_payload", retryable: true });
   assert.deepEqual(advisorActionTarget({ type: "constructor", payload: {} }), []);
-});
+}
 
-test("target keys follow the kind", () => {
+{ // target keys follow the kind
   assert.deepEqual(advisorActionTarget({ type: "create_work", payload: { title: "  Login  " } }), ["Login"]);
   assert.deepEqual(advisorActionTarget({ type: "create_work", payload: {} }), []);
   assert.deepEqual(advisorActionTarget({ type: "cancel_work", payload: { work_id: " w1 " } }), ["w1"]);
@@ -95,12 +96,14 @@ test("target keys follow the kind", () => {
   assert.deepEqual(advisorActionTarget({ type: "handoff_to_window", payload: { project_id: null } }), ["general"]);
   assert.deepEqual(advisorActionTarget({ type: "handoff_to_window", payload: { project_id: " p1 " } }), ["p1"]);
   assert.deepEqual(advisorActionTarget({ type: "run_librarian", payload: {} }), ["run_librarian"]);
+}
 });
 
 const fp = (type, payload) => advisorActionFingerprint({ type, payload });
 const api = (extra = {}) => ({ method: "POST", path: "/api/v1/works/w1/x", reason: "r", ...extra });
 
-test("fingerprints ignore what execution strips and what is never sent", () => {
+test("fingerprints ignore stripped fields, change with content, and are null when unreadable", () => {
+{ // fingerprints ignore what execution strips and what is never sent
   assert.equal(fp("update_work", { work_id: "w1", title: "T" }), fp("update_work", { work_id: " w1 ", title: " T ", expected_version: 9 }));
   assert.equal(fp("cancel_work", { work_id: "w1", reason: "why" }), fp("cancel_work", { work_id: "w1 ", reason: " why " }));
   assert.equal(fp("call_api", api({ body: { a: 1, b: { c: 2, d: 3 } } })), fp("call_api", api({ body: { b: { d: 3, c: 2 }, a: 1 } })));
@@ -112,9 +115,9 @@ test("fingerprints ignore what execution strips and what is never sent", () => {
   assert.equal(fp("call_api", api({ reason: "one" })), fp("call_api", api({ reason: "another" })));
   assert.equal(fp("call_api", api({ body: { a: 1 } })), fp("call_api", api({ reason: "other", body: { a: 1 } })));
   assert.equal(fp("delete_work", { work_id: "w1", reason: "a" }), fp("delete_work", { work_id: "w1", reason: "b" }));
-});
+}
 
-test("fingerprints change with target, content, reopen, method, path and values in the body", () => {
+{ // fingerprints change with target, content, reopen, method, path and values in the body
   const base = fp("send_work_instruction", { work_id: "w1", body: "do it", reopen: true });
   assert.notEqual(base, fp("send_work_instruction", { work_id: "w2", body: "do it", reopen: true }));
   assert.notEqual(base, fp("send_work_instruction", { work_id: "w1", body: "do that", reopen: true }));
@@ -126,9 +129,9 @@ test("fingerprints change with target, content, reopen, method, path and values 
   assert.notEqual(fp("call_api", api()), fp("call_api", api({ path: "/api/v1/works/w2/x" })));
   assert.notEqual(fp("call_api", api({ body: { a: "x" } })), fp("call_api", api({ body: { a: "x " } })));
   assert.notEqual(fp("call_api", api({ body: { a: 1 } })), fp("call_api", api({ body: { a: 2 } })));
-});
+}
 
-test("unreadable fields give a null fingerprint; omitted body is a valid value", () => {
+{ // unreadable fields give a null fingerprint; omitted body is a valid value
   assert.equal(fp("send_work_instruction", { work_id: "w1", body: "x", reopen: "true" }), null);
   assert.equal(fp("update_work", { work_id: "w1" }), null);
   assert.equal(fp("cancel_work", { work_id: "w1" }), null);
@@ -143,6 +146,7 @@ test("unreadable fields give a null fingerprint; omitted body is a valid value",
   assert.equal(fp("pause_work", { work_id: "w1" }), undefined);
   assert.match(fp("send_work_instruction", { work_id: "w1", body: "x" }), /^[0-9a-f]{64}$/u);
   assert.notEqual(fp("send_work_instruction", { work_id: "w1", body: "x" }), fp("send_work_instruction", { work_id: "w1", body: "x", reopen: true }));
+}
 });
 
 const failure = (over) => ({
@@ -152,7 +156,8 @@ const failure = (over) => ({
 const cand = (over) => ({ type: "update_work", targets: ["w1"], approval: true, fingerprint: "F", ...over });
 const plan = (failures, candidates, recorded) => planFollowupActions(failures, candidates, recorded);
 
-test("reconciliation: same approved content is retried, changed content waits for approval", () => {
+test("reconciliation: approval, retry and unknown-failure rules", () => {
+{ // reconciliation: same approved content is retried, changed content waits for approval
   assert.deepEqual(plan([failure()], [cand()]), [{ action: "execute", sourceIndex: 0 }]);
   assert.deepEqual(plan([failure()], [cand({ fingerprint: "G" })]), [{ action: "hold", reason: "followupHeldChanged" }]);
   assert.deepEqual(plan([failure()], [cand({ fingerprint: null })]), [{ action: "hold", reason: "followupHeldChanged" }]);
@@ -161,9 +166,9 @@ test("reconciliation: same approved content is retried, changed content waits fo
   // another work_id on an approval kind is a changed target
   assert.deepEqual(plan([failure({ code: "work_not_found" })], [cand({ targets: ["w2"] })]), [{ action: "hold", reason: "followupHeldChanged" }]);
   assert.deepEqual(plan([], [cand()]), [{ action: "hold", reason: "followupHeldOther" }]);
-});
+}
 
-test("reconciliation: without approval, retryable fixes run and others stop", () => {
+{ // reconciliation: without approval, retryable fixes run and others stop
   const f = failure({ type: "send_file", code: "upload_rate_limited", approval: false, target: "/a.txt", fingerprint: undefined });
   const c = { type: "send_file", targets: ["/a.txt"], approval: false };
   assert.deepEqual(plan([f], [c]), [{ action: "execute", sourceIndex: 0 }]);
@@ -173,9 +178,9 @@ test("reconciliation: without approval, retryable fixes run and others stop", ()
   assert.deepEqual(plan([g], [c]), [{ action: "execute", sourceIndex: 0 }]);
   const h = failure({ type: "pause_work", code: "version_conflict", approval: false, target: "w1", fingerprint: undefined });
   assert.deepEqual(plan([h], [{ type: "pause_work", targets: ["w9"], approval: false }]), [{ action: "hold", reason: "followupHeldOther" }]);
-});
+}
 
-test("reconciliation: an unknown failure on the same target stops everything, even beside a retryable one", () => {
+{ // reconciliation: an unknown failure on the same target stops everything, even beside a retryable one
   const limited = failure({ index: 0, type: "send_file", code: "upload_rate_limited", approval: false, target: "/a.txt", fingerprint: undefined });
   const unknown = failure({ index: 1, type: "send_file", status: "unknown", code: "upload_unknown", retryable: false, approval: false, target: "/a.txt", fingerprint: undefined });
   const c = { type: "send_file", targets: ["/x/../a.txt", "/a.txt"], approval: false };
@@ -187,9 +192,11 @@ test("reconciliation: an unknown failure on the same target stops everything, ev
   const a = { type: "call_api", targets: ["POST /api/v1/x"], approval: true, fingerprint: "F" };
   assert.deepEqual(plan([notSent, resultUnknown], [a]), [{ action: "hold", reason: "followupHeldUnknown" }]);
   assert.deepEqual(plan([resultUnknown], [{ ...a, fingerprint: "G" }]), [{ action: "hold", reason: "followupHeldUnknown" }]);
+}
 });
 
-test("reconciliation: recorded failures are never run again, whatever the new index", () => {
+test("reconciliation: each failure is used once", () => {
+{ // reconciliation: recorded failures are never run again, whatever the new index
   const f = failure({ index: 3 });
   assert.deepEqual(plan([f], [cand()], new Set([3])), [{ action: "hold", reason: "followupHeldRecorded" }]);
   // a second failure of the same type is not used for a recorded target either
@@ -198,9 +205,9 @@ test("reconciliation: recorded failures are never run again, whatever the new in
     { action: "hold", reason: "followupHeldRecorded" },
     { action: "execute", sourceIndex: 4 },
   ]);
-});
+}
 
-test("reconciliation: one failure is retried by one action only", () => {
+{ // reconciliation: one failure is retried by one action only
   assert.deepEqual(plan([failure()], [cand(), cand()]), [
     { action: "execute", sourceIndex: 0 },
     { action: "hold", reason: "followupHeldOther" },
@@ -219,9 +226,9 @@ test("reconciliation: one failure is retried by one action only", () => {
     { action: "execute", sourceIndex: 0 },
     { action: "hold", reason: "followupHeldOther" },
   ]);
-});
+}
 
-test("reconciliation: a broken owl-actions block lets a non-approval action run once per target", () => {
+{ // reconciliation: a broken owl-actions block lets a non-approval action run once per target
   const broken = failure({ index: -1, type: "owl-actions", code: "invalid_payload", approval: false, target: null, fingerprint: undefined });
   const c = { type: "pause_work", targets: ["w1"], approval: false };
   assert.deepEqual(plan([broken], [c, c]), [
@@ -229,6 +236,7 @@ test("reconciliation: a broken owl-actions block lets a non-approval action run 
     { action: "hold", reason: "followupHeldOther" },
   ]);
   assert.deepEqual(plan([broken], [cand()]), [{ action: "hold", reason: "followupHeldOther" }]);
+}
 });
 
 test("the follow-up turn text carries results, failures as external data, then the instruction", () => {

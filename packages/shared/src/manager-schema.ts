@@ -1,4 +1,4 @@
-import { ACCEPTANCE_CRITERION_ID_PREFIX, CRITERION_KINDS, CRITERION_ORIGIN_KINDS, CRITERION_ORIGIN_QUOTE_MAX, CRITERION_ORIGIN_SOURCES, CRITERION_REQUIREMENTS } from "./acceptance-criteria.js";
+import { ACCEPTANCE_CRITERION_ID_PREFIX, CRITERION_KINDS, CRITERION_ORIGIN_KINDS, CRITERION_ORIGIN_QUOTE_MAX, CRITERION_ORIGIN_SOURCES, CRITERION_REQUIREMENTS, OWNER_NEEDED_CAUSES } from "./acceptance-criteria.js";
 import { UI_CHANGE_LEVELS } from "./design-documents.js";
 import { CHECK_WEIGHTS } from "./task-necessity.js";
 import { KNOWLEDGE_EXTERNAL_COMMAND_RULE } from "./agent-rules.js";
@@ -28,8 +28,9 @@ const MANAGER_TASK_SCHEMA: RoleSchema = objectSchema({
       serves: { type: "string", minLength: 1, description: "the part of the request this criterion serves" },
       if_omitted: { type: "string", minLength: 1, description: "what goes wrong for the request without this criterion" },
       check_weight: { type: "string", enum: CHECK_WEIGHTS, description: "light: reading files, unit tests, typecheck, building the touched package; medium: the full test suite, an integration run or a local server or browser on temporary data; heavy: real model or paid API calls, production-size data or copies of it, every item of a large set, or runs of about ten minutes or more" },
-      kind: { type: "string", enum: CRITERION_KINDS, description: "spec_test: asks to add or change a test that pins the specification; work_check: anything else (confirming the work is right)" },
+      kind: { type: "string", enum: CRITERION_KINDS, description: "spec_test: asks for a test that must remain and meets a test-keeping criterion (main behavior, guard for money/data/secrets, regression of a real bug); work_check: anything else (confirming the work is right)" },
       weight_reason: { type: "string", description: "for heavy only: why no lighter check can prove what the request needs; empty string otherwise" },
+      outside_state: { type: "string", description: "the state outside this Task that decides pass or fail (a live service, another Work, a person's answer, an external job, a tool or device the sandbox lacks); empty string when commands and tests run in the Worker's worktree decide it. A required criterion with a non-empty outside_state is rejected unless the Owner wrote it" },
       requirement: { type: "string", enum: CRITERION_REQUIREMENTS, description: "required: the Task is not done without it; keep these few. goal: wanted but not required; when it is not met the Worker reports why and the Task still completes. Make a criterion that depends on anything outside the Task, and a count or procedure criterion, goal" },
       origin: objectSchema({
         kind: { type: "string", enum: CRITERION_ORIGIN_KINDS, description: "owner: the criterion restates something the Owner wrote in the Work summary, an instruction or a Decision answer; manager: you added it yourself" },
@@ -104,11 +105,20 @@ const MANAGER_TASK_SCHEMA: RoleSchema = objectSchema({
   auto_recovery: objectSchema({
     criteria_relaxations: {
       type: "array",
-      description: "automatic recovery only, on a retried Task: one entry for each criterion you loosened (changed text or check); [] otherwise",
+      description: "on a retried Task: one entry for each criterion you changed in an automatic recovery or to repair an acceptance defect (changed text or check, or added a dependency for it); [] otherwise",
       items: objectSchema({
         criterion_id: { type: "string", minLength: 1, description: "id of the loosened criterion, e.g. AC2" },
         reason: { type: "string", minLength: 1, description: "why the earlier wording could not be proven inside the Task" },
         keeps: { type: "string", minLength: 1, description: "what the loosened criterion still checks" },
+        moved_to: {
+          type: "array",
+          example: [],
+          description: "criteria that received the part this Task cannot prove, in Tasks added by this plan; [] if nothing moved",
+          items: objectSchema({
+            task_id: { type: "string", minLength: 1, description: "id of a Task added by this plan" },
+            criterion_id: { type: "string", minLength: 1, description: "id of its criterion, e.g. AC1" },
+          }),
+        },
       }),
     },
     criterion_checks: {
@@ -178,6 +188,18 @@ export const MANAGER_REPLAN_OUTPUT_SCHEMA: RoleSchema = objectSchema({
       reason: { type: "string", minLength: 1, description: "why, in one sentence" },
     }),
     description: "replan after an Owner request only: cancel or complete open Tasks; [] to leave every open Task as it is",
+  },
+  owner_needed: {
+    type: "array",
+    example: [],
+    description: "Owner criteria to ask the Owner about (a defect they have not answered; owner_quote \"\"), or ones the Owner has already said to drop or change (a defect names it, or it was moved; owner_quote copies their words); [] in every other case",
+    items: objectSchema({
+      task_id: { type: "string", minLength: 1, description: "id of the Task that holds the criterion: the failed Task, or the Task it was moved to" },
+      criterion_id: { type: "string", minLength: 1, description: "id of that Task's criterion, named in acceptance_defects or moved there (moved_to), e.g. AC2" },
+      cause: { type: "string", enum: OWNER_NEEDED_CAUSES, description: "wish_lost: what the Owner asked for would be lost, reduced or left unchecked; cost: money the Owner did not ask to spend; irreversible: an operation that cannot be undone or an external publication; owner_work: work only the Owner can do (login, keys); ambiguous: readings that change the result" },
+      detail: { type: "string", minLength: 1, description: "what is reduced or what the Owner must decide (with a non-empty owner_quote: what the Owner decided), in short sentences without ids or internal names" },
+      owner_quote: { type: "string", description: "\"\" to ask the Owner; when the Owner has already decided, their words from the current instruction or answer, copied exactly as written" },
+    }),
   },
   skills_used: SKILLS_USED_SCHEMA,
 });

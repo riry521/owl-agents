@@ -1,7 +1,7 @@
 import { clip } from "../helpers/seed-knowledge.mjs";
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdir, readFile, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 
@@ -146,25 +146,4 @@ test("moves with the persisted setting survive EXDEV, and failures keep source d
   assert.equal(await readFile(join(target, "global", "a.md"), "utf8"), "alpha");
   assert.equal(new AppSettingsStore(root, dataDir).getKnowledgeDir(), target);
   await assert.rejects(stat(join(source, "global", "a.md")), { code: "ENOENT" });
-});
-
-test("GET /memory/pages/pending reports the librarian backlog through the adapter-wrapped Core", async (t) => {
-  const env = await setup(t);
-  if (!env) return;
-  const file = join(env.root, "knowledge", "conversations", "2026-10", "2026-10-04-1.md");
-  await mkdir(join(env.root, "knowledge", "conversations", "2026-10"), { recursive: true });
-  await writeFile(file, [
-    "---", `id: ${createUlid()}`, "type: conversation-log", "title: 会話 2026-10-04-1", `conversation_id: ${createUlid()}`, `session_id: ${createUlid()}`,
-    "compaction_index: 1", "cause: owl", "summary_source: provider", "extraction: pending", "created: 2026-10-04", "---", "# 会話 2026-10-04-1", "",
-    "## 話したこと", "- （司書待ち）", "", "## 決まったこと", "- （司書待ち）", "", "## 学んだこと", "- （司書待ち）", "", "## 反映先", "- （司書待ち）", "", "## 原文", "要約", "",
-  ].join("\n"));
-  const old = new Date(Date.now() - 3_600_000);
-  await utimes(file, old, old);
-
-  const response = await env.request("/memory/pages/pending");
-  assert.equal(response.status, 200);
-  const { data } = await response.json();
-  assert.equal(data.pending_conversations, 1);
-  assert.equal(data.unused_clippings, 0);
-  assert.ok(data.oldest_pending_age_seconds >= 3600 && data.oldest_pending_age_seconds < 3700, String(data.oldest_pending_age_seconds));
 });

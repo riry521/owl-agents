@@ -49,6 +49,21 @@ export function readTaskGoalShortfalls(json: string | null | undefined): GoalSho
   }
 }
 
+/**
+ * Criteria Core lowered to goals read as goals, with the reason: a required criterion with a Worker goal shortfall, which only
+ * WorkflowEngine.liftExhaustedUnverifiable records. Derived from the shortfalls, not written to acceptance_criteria_json, so a later
+ * Worker run that does not lower it reads it as required again.
+ */
+export function withCoreLoweredGoals(criteria: readonly StoredAcceptanceCriterion[], shortfallsJson: string | null | undefined): { criteria: StoredAcceptanceCriterion[]; lowered: { criterion_id: string; reason: string }[] } {
+  const reasons = new Map(readTaskGoalShortfalls(shortfallsJson).filter((entry) => entry.source === "worker").map((entry) => [entry.criterion_id, entry.reason]));
+  const lowered = criteria.flatMap((criterion) => {
+    const reason = reasons.get(criterion.id);
+    return reason !== undefined && !isGoalCriterion(criterion) ? [{ criterion_id: criterion.id, reason }] : [];
+  });
+  const ids = new Set(lowered.map((entry) => entry.criterion_id));
+  return { criteria: criteria.map((criterion) => ids.has(criterion.id) ? { ...criterion, requirement: "goal" } : criterion), lowered };
+}
+
 /** A Worker success replaces the column with this run's shortfalls (NULL when none), so a goal met by a later attempt is not kept as unmet. */
 export function replaceTaskGoalShortfalls(transaction: CoreWriteLaneTransaction, taskId: string, shortfalls: readonly GoalShortfall[]): void {
   const blank = shortfalls.find((entry) => !isNonBlankReason(entry.reason));

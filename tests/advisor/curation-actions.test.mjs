@@ -443,7 +443,8 @@ function assertPlain(message, runIds) {
   assert.doesNotMatch(message, /\{|\//u, message);
 }
 
-test("three curations from one reply raise one plain info notice with a line per kind", async (t) => {
+test("curation notices: one line per kind, failures in the warning notice, nothing when unchanged", async (t) => {
+{ // three curations from one reply raise one plain info notice with a line per kind
   const { core } = await setup(t);
   core.pageLibrarian.run = async () => ({ actions_taken: [{ path: "notes/secret.md" }], warnings: [] });
   core.curateSkills = async () => ({ state_changes: [{ skill: "s1" }], awaiting_approval: [], warnings: [] });
@@ -456,9 +457,9 @@ test("three curations from one reply raise one plain info notice with a line per
   assert.equal(notices[0].severity, "info");
   assert.deepEqual(notices[0].message.split("\n"), ["ナレッジを整理しました", "スキルを整理しました", "承認待ちのルール提案があります（2件）"]);
   assertPlain(notices[0].message, core.listCurationRuns({ limit: 10 }).items.map((run) => run.id));
-});
+}
 
-test("a failed curation is one plain line in the same warning notice, without its error", async (t) => {
+{ // a failed curation is one plain line in the same warning notice, without its error
   const { core } = await setup(t);
   core.pageLibrarian.run = async () => { throw new Error("librarian exploded at /secret/path {x}"); };
   core.curateSkills = async () => ({ state_changes: [{ skill: "s1" }], awaiting_approval: [], warnings: [] });
@@ -469,19 +470,20 @@ test("a failed curation is one plain line in the same warning notice, without it
   assert.equal(notices[0].severity, "warning");
   assert.deepEqual(notices[0].message.split("\n"), ["ナレッジ整理に失敗しました", "スキルを整理しました"]);
   assertPlain(notices[0].message, core.listCurationRuns({ limit: 10 }).items.map((run) => run.id));
-});
+}
 
-test("a skill curation that only applied proposals still raises the skill line", async (t) => {
+{ // a skill curation that only applied proposals still raises the skill line
   const { core } = await setup(t);
   core.curateSkills = async () => ({ state_changes: [], applied: [{ id: "p1", target: "s1" }], trials_ended: [], awaiting_approval: [], warnings: [] });
   await replyWithAllCurations(core);
   assert.deepEqual(alerts(core, "curation_notice").map((n) => n.message), ["スキルを整理しました"]);
-});
+}
 
-test("curations that changed nothing raise no notice", async (t) => {
+{ // curations that changed nothing raise no notice
   const { core } = await setup(t);
   await replyWithAllCurations(core);
   assert.equal(alerts(core, "curation_notice").length, 0);
+}
 });
 
 test("a single background curation raises one notice for itself, for success and for failure", async (t) => {

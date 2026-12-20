@@ -709,11 +709,14 @@ export class AdvisorSessionRuntime {
    * pending; it is repeated and finally the session is stopped (watchInterrupt), so the turn always ends.
    */
   public async interruptTurn(sessionId: string): Promise<{ status: "interrupted" | "interrupting" | "not_running" | "unsupported"; turn_id: string | null }> {
-    const turn = this.config.db.get<{ id: string }>(
-      "SELECT id FROM advisor_turns WHERE session_id = ? AND status = 'running' LIMIT 1", sessionId,
-    );
     const slot = [...this.slots.values()].find((candidate) => candidate.sessionId === sessionId)
-      ?? [...this.slots.values()].find((candidate) => candidate.driver === null && candidate.lastTurnTarget?.sessionId === sessionId);
+      ?? [...this.slots.values()].find((candidate) => candidate.lastTurnTarget?.sessionId === sessionId);
+    // While a retry moves the turn to a new session, the running turn still carries the old id
+    // (lastTurnTarget) although callers already pass the new one.
+    const oldSessionId = slot?.lastTurnTarget?.sessionId ?? sessionId;
+    const turn = this.config.db.get<{ id: string }>(
+      "SELECT id FROM advisor_turns WHERE session_id IN (?, ?) AND status = 'running' LIMIT 1", sessionId, oldSessionId,
+    );
     if (!turn || !slot) return { status: "not_running", turn_id: null };
     if (slot.driver === null) {
       // The driver is being replaced (retrySendOnFreshSession): leave the request for it to pick up.
@@ -1342,6 +1345,22 @@ export class AdvisorSessionRuntime {
         : loadedRequest;
     }
 
+    if ((slot.driver === null || slot.sessionId !== sessionId) && !this.stopped) {
+      // The driver was discarded while the session's queue stayed alive (a forced stop after an interrupt
+      // timed out): bring up a replacement and move this turn and the rest of the queue onto it.
+      const conversation = this.config.db.get<{ owner_id: string }>(`SELECT owner_id FROM conversations WHERE id = ?`, turnRow.conversation_id);
+      if (conversation) {
+        try {
+          const fresh = await this.ensureSession(conversation.owner_id, turnRow.conversation_id);
+          if (fresh.id !== sessionId && slot.driver !== null && slot.sessionId === fresh.id) {
+            await this.moveTurnsToSession(sessionId, fresh.id, turnRow.id);
+            sessionId = fresh.id;
+          }
+        } catch (error) {
+          console.warn(`[owl-core] Could not replace the Advisor session ${sessionId}`, error);
+        }
+      }
+    }
     const driver = slot.driver;
     if (!driver || slot.sessionId !== sessionId) {
       const message = "The advisor session process is not running.";

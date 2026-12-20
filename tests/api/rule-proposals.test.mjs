@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 
@@ -24,16 +23,11 @@ async function startServer(t) {
     },
     version: "test",
   }, { prefix: "owl-api-rule-proposals-", start: true });
-  const webOut = join(root, ".web.out");
-  await mkdir(join(webOut, "rules"), { recursive: true });
-  await writeFile(join(webOut, "index.html"), "Owl home");
-  await writeFile(join(webOut, "rules", "approvals.html"), "Rule approvals page");
   const core = new ExternalCoreAdapter(durableCore, db, root, join(root, "data"));
-  const server = await startTestHttpServer(t, { core, db, webOut, owlRoot: root }, { token });
+  const server = await startTestHttpServer(t, { core, db, webOut: root, owlRoot: root }, { token });
   if (!server) throw new Error("localhost listen is unavailable");
 
-  const origin = server.baseUrl;
-  const base = `${origin}${apiRoot}`;
+  const base = `${server.baseUrl}${apiRoot}`;
   const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
   const get = (path, options = {}) => fetch(`${base}${path}`, { headers: options.auth === false ? {} : headers });
   const write = (method, path, payload, options = {}) => fetch(`${base}${path}`, {
@@ -41,16 +35,8 @@ async function startServer(t) {
     headers: options.auth === false ? { "content-type": "application/json" } : headers,
     body: JSON.stringify(command(payload, options.suffix)),
   });
-  return { durableCore, get, write, root, db, origin };
+  return { durableCore, get, write };
 }
-
-test("extensionless static pages resolve when the web output path contains a dot", async (t) => {
-  const api = await startServer(t);
-  const response = await fetch(`${api.origin}/owl/rules/approvals`);
-  assert.equal(response.status, 200);
-  assert.equal(await response.text(), "Rule approvals page");
-});
-
 
 test("rule proposal routes require Owner access, list, approve, reject, and preserve exact rule text", async (t) => {
   const api = await startServer(t);

@@ -161,12 +161,16 @@ test('renders turn classes, badge text and Advisor textarea class', () => {
   assert.match(html, /The Manager is applying your instruction/);
 });
 
-test('blocked Works disable input and show the reason', () => {
+test('blocked Works disable input, the clip button and the drop, and show the reason', () => {
   for (const [state, text] of [['memo', 'Start the Work'], ['cancelled', 'cancelled Work cannot']]) {
     const { html } = render(freshProps({ work: { id: 'w1', state, state_version: 1 } }));
     assert.match(html, /<textarea[^>]*disabled/);
     assert.match(html, new RegExp(text));
   }
+  const { tree } = render(freshProps({ work: { id: 'w1', state: 'cancelled', state_version: 1 } }));
+  assert.equal(find(tree, (n) => n.type === MockAttachButton).props.disabled, true);
+  find(tree, (n) => n.type === 'form').props.onDrop([new File(['a'], 'a.txt')]);
+  assert.equal(addCalls.length, 0, 'the drop is ignored too');
 });
 
 test('completed Work confirms, then sends reopen:true with expectedVersion', async () => {
@@ -184,7 +188,7 @@ test('completed Work confirms, then sends reopen:true with expectedVersion', asy
   delete globalThis.window;
 });
 
-test('409 version_conflict shows an alert, keeps the draft and calls onWorkChanged', async () => {
+test('409 version_conflict keeps the draft; every send failure shows an alert and calls onWorkChanged once', async () => {
   let changed = 0;
   const props = freshProps({ onWorkChanged: () => { changed += 1; } });
   sendImpl = async () => { throw Object.assign(new Error('version_conflict'), { code: 'version_conflict' }); };
@@ -195,17 +199,15 @@ test('409 version_conflict shows an alert, keeps the draft and calls onWorkChang
   assert.match(html, /role="alert"/);
   assert.match(html, /The Work changed/);
   assert.match(html, />keep me<\/textarea>/);
-});
 
-test('non-409 failures (network, 500) show an alert and call onWorkChanged once', async () => {
+  // non-409 failures (network, 500) show an alert and call onWorkChanged once
   for (const err of [new TypeError('fetch failed'), Object.assign(new Error('boom'), { status: 500 })]) {
-    let changed = 0;
-    const props = freshProps({ onWorkChanged: () => { changed += 1; } });
+    let otherChanged = 0;
     sendImpl = async () => { throw err; };
-    const { html } = await typeAndSubmit(props, 'keep me');
+    const other = await typeAndSubmit(freshProps({ onWorkChanged: () => { otherChanged += 1; } }), 'keep me');
     sendImpl = async () => ({});
-    assert.equal(changed, 1);
-    assert.match(html, /role="alert"/);
+    assert.equal(otherChanged, 1);
+    assert.match(other.html, /role="alert"/);
   }
 });
 
@@ -229,13 +231,6 @@ test('drop, paste and the clip button all reach the same add() with the same fil
   find(tree, (n) => n.type === 'textarea').props.onPaste(textPaste);
   assert.equal(addCalls.length, 3);
   assert.notEqual(textPaste.prevented, true);
-});
-
-test('a Work that cannot take instructions stops the clip button and the drop', () => {
-  const { tree } = render(freshProps({ work: { id: 'w1', state: 'cancelled', state_version: 1 } }));
-  assert.equal(find(tree, (n) => n.type === MockAttachButton).props.disabled, true);
-  find(tree, (n) => n.type === 'form').props.onDrop([new File(['a'], 'a.txt')]);
-  assert.equal(addCalls.length, 0);
 });
 
 test('body only, attachment only and both send once with attachmentIds', async () => {

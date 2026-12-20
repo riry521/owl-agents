@@ -17,7 +17,7 @@ import { readCodexCompactionSummaries, waitForCompactionSummary } from "./compac
 import { SessionActivityTracker } from "./session-activity.js";
 import { codexErrorInfoOf } from "./codex-error-info.js";
 import { classifyProviderFailure, formatProviderError, sessionFailureMessage, turnFailureProviderError } from "./provider-error.js";
-import { agentUserInstructionEnv, buildAgentPermissionArgs, buildCodexCustomProviderArgs, externalJsonBlock, reapProcessGroup, uncachedInputTokens, signalProcessGroup } from "@owl/shared";
+import { agentUserInstructionEnv, buildAgentPermissionArgs, buildCodexCustomProviderArgs, createRunSandbox, externalJsonBlock, reapProcessGroup, uncachedInputTokens, signalProcessGroup } from "@owl/shared";
 
 const STDERR_RING_BUFFER_BYTES = 8 * 1024;
 const DEFAULT_STOP_GRACE_MS = 5000;
@@ -224,6 +224,8 @@ export class CodexSessionDriver implements ProviderSession {
   private childClosed = false;
   /** The group reap started when the child exited; later stop() calls wait on it instead of signalling a pid that may have been reused. */
   private groupReap: Promise<void> | null = null;
+  /** Replaced by the run sandbox's reap, which also ends marked processes outside the group and removes the run TMPDIR. */
+  private reap: typeof reapProcessGroup = reapProcessGroup;
   private sessionExitEmitted = false;
   private readonly stderrBuffer: string[] = [];
   private stderrBufferBytes = 0;
@@ -294,6 +296,7 @@ export class CodexSessionDriver implements ProviderSession {
     executablePath: string,
     options: { readonly reapGraceMs?: number } = {},
   ): Promise<CodexSessionDriver> {
+    const sandbox = createRunSandbox(request.env);
     let child: ChildProcess;
     try {
       child = spawn(executablePath, [
@@ -305,16 +308,18 @@ export class CodexSessionDriver implements ProviderSession {
         "app-server",
       ], {
         cwd: request.cwd,
-        env: { ...request.env, ...agentUserInstructionEnv("codex", request.env) },
+        env: { ...sandbox.env, ...agentUserInstructionEnv("codex", request.env) },
         shell: false,
         detached: true,
         stdio: ["pipe", "pipe", "pipe"],
       }) as unknown as ChildProcess;
     } catch (cause) {
+      void sandbox.reap(undefined);
       throw new Error(formatProviderError("codex", cause));
     }
 
     const driver = new CodexSessionDriver(child, request.on_stdout_line, request.on_activity, options.reapGraceMs);
+    driver.reap = sandbox.reap;
     driver.requestedEffort = request.effort;
     driver.codexHome = request.env.CODEX_HOME || join(request.env.HOME || homedir(), ".codex");
     try {
@@ -527,7 +532,7 @@ export class CodexSessionDriver implements ProviderSession {
     });
     this.child.on("close", (code: number | null, signal: NodeJS.Signals | null) => {
       this.childClosed = true;
-      this.groupReap = reapProcessGroup(this.child.pid, { graceMs: this.reapGraceMs });
+      this.groupReap = this.reap(this.child.pid, { graceMs: this.reapGraceMs });
       this.handleExit(code, signal, null);
     });
   }

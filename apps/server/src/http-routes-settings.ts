@@ -53,6 +53,7 @@ import { isUlid } from "./ids.js";
 import { parseChannelIds } from "./integration-store.js";
 import { MODEL_PRESET_NAME_MAX_LENGTH, MODEL_SETTING_EFFORTS, MODEL_SETTING_ROLES } from "@owl/shared/default-role-models";
 import { settingsReason } from "@owl/core/dist/settings-store.js";
+import { refreshAllModelCatalogs } from "./model-catalog.js";
 import { SettingsValidationError } from "@owl/shared/settings-validation";
 
 const MAX_ADVISOR_PERSONA_LENGTH = 8_000;
@@ -1083,6 +1084,17 @@ export const SETTINGS_ROUTES: readonly ApiRoute[] = [
       requireOwner(request);
       const models = await context.core.getProviderModels();
       sendJson(response, 200, { request_id: requestIdValue, data: models });
+    },
+  },
+  {
+    method: "POST",
+    path: "/api/v1/settings/provider-models/refresh",
+    async handle(route) {
+      const { context, request, response } = route;
+      requireOwner(request);
+      const failed_providers = await refreshAllModelCatalogs();
+      const models = await context.core.getProviderModels();
+      sendJson(response, 200, { request_id: route.requestId, data: { models, failed_providers } });
     },
   },
   {

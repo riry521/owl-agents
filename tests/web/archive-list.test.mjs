@@ -184,7 +184,7 @@ test('archived Works sort newest-archived first and group by day', () => {
   assert.deepEqual(groups.map((g) => g.works.map((w) => w.id)), [['new2', 'new'], ['mid'], ['legacy'], ['old']]);
 });
 
-test('archive row shows number, title, project, state, time and restore/delete only', () => {
+test('archive row shows number, title, project, state, time and restore/delete only, and its buttons call the handlers with the Work', () => {
   const row = callComponent(archiveModule.ArchiveRow, {
     work: work('a', '2026-10-01T00:00:00Z', { display_number: 7 }),
     projectName: 'Owl',
@@ -199,23 +199,14 @@ test('archive row shows number, title, project, state, time and restore/delete o
   }
   assert.equal(row.type, 'li');
   assert.equal(findAll(row, (n) => n.type === 'button').length, 2);
-});
 
-test('archive row buttons call restore and delete handlers with the Work', () => {
   const calls = [];
-  const w = work('a', '2026-10-01T00:00:00Z');
-  const row = callComponent(archiveModule.ArchiveRow, {
-    work: w, projectName: null, locale: 'en', t, onRestore: (x) => calls.push(['restore', x.id]), onDelete: (x) => calls.push(['delete', x.id]),
+  const clickable = callComponent(archiveModule.ArchiveRow, {
+    work: work('a', '2026-10-01T00:00:00Z'), projectName: null, locale: 'en', t, onRestore: (x) => calls.push(['restore', x.id]), onDelete: (x) => calls.push(['delete', x.id]),
   });
-  buttonWith(row, 'Restore').props.onClick();
-  buttonWith(row, 'Delete').props.onClick();
+  buttonWith(clickable, 'Restore').props.onClick();
+  buttonWith(clickable, 'Delete').props.onClick();
   assert.deepEqual(calls, [['restore', 'a'], ['delete', 'a']]);
-});
-
-test('restoring an archived Work calls the unarchive operation for that Work', async () => {
-  removeCalls.length = 0;
-  await archiveModule.restoreArchivedWork(work('a', '2026-10-01T00:00:00Z'));
-  assert.deepEqual(removeCalls, [{ ids: ['a'], kind: 'unarchive' }]);
 });
 
 test('archive list keeps rows without archived_at and shows number and project at every width', () => {
@@ -226,7 +217,10 @@ test('archive list keeps rows without archived_at and shows number and project a
   assert.doesNotMatch(narrow, /archive-row__(number|project)[^{]*\{[^}]*display:\s*none/u);
 });
 
-test('deleting an archived Work runs only after the confirmation is accepted', async () => {
+test('restoring an archived Work unarchives it; deleting runs only after the confirmation is accepted', async () => {
+  removeCalls.length = 0;
+  await archiveModule.restoreArchivedWork(work('a', '2026-10-01T00:00:00Z'));
+  assert.deepEqual(removeCalls, [{ ids: ['a'], kind: 'unarchive' }]);
   removeCalls.length = 0;
   const w = work('a', '2026-10-01T00:00:00Z');
   const prompts = [];

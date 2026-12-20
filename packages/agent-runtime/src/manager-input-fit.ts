@@ -57,7 +57,7 @@ function* finalizeCandidates(input: Input): Generator<Input> {
   const clipped = (base: Input, max: number): Input => ({
     ...clipKeys(base, ["tasks", "reports"], max),
     context: {
-      ...clipKeys(slimContext, ["goal_shortfalls", "design_documents", "backlog_items", "removed_owner_criteria", "work_review"], max),
+      ...clipKeys(slimContext, ["goal_shortfalls", "design_documents", "backlog_items", "criteria_relaxations", "removed_owner_criteria", "work_review"], max),
       // The Work's own Acceptance and Goals lines (task_id null) are what the verdict is about.
       criteria_index: mapList(slimContext.criteria_index, (entry) => (isRecord(entry) && entry.task_id !== null ? clipTexts(entry, max) : entry)),
     },
@@ -168,7 +168,7 @@ function* denseStages(input: Input, original: Input): Generator<Input> {
  */
 function* replanCandidates(input: Input): Generator<Input> {
   const context = input.context as Input;
-  const planKeys = ["current_plan", "design_documents", "removed_owner_criteria", "work_review", "final_verdict"];
+  const planKeys = ["current_plan", "design_documents", "criteria_relaxations", "removed_owner_criteria", "work_review", "final_verdict"];
   for (const max of TEXT_LIMITS) yield { ...input, context: clipKeys(context, planKeys, max) };
 
   const taskIds = new Set(Array.isArray(input.tasks) ? input.tasks.map((task) => (isRecord(task) ? task.id : null)) : []);

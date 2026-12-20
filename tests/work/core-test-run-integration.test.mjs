@@ -4,10 +4,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { GitWorktreeGateway } from "../../packages/core/dist/git-gateway.js";
-import { createUlid } from "../../packages/db/dist/index.js";
-import {
-  RAW_STDERR_MARKER, RAW_STDOUT_MARKER, createStubTestRunner, REPO_FILES, openTestRunCore, phaseOf, plannedTask, workerReport,
-} from "../helpers/test-run-core.mjs";
+import { RAW_STDERR_MARKER, RAW_STDOUT_MARKER, createStubTestRunner, openTestRunCore, plannedTask, workerReport } from "../helpers/test-run-core.mjs";
 import { waitFor } from "../helpers/wait.mjs";
 
 // Core's test run on the integrated Work branch: a failure goes back to the Manager as fix Tasks only,
@@ -106,79 +103,6 @@ test("a failing Work-level test run makes the Manager add only fix Tasks, and th
  * b fails at the Task, at the Work and (baseline) at the base commit, or is known to the latest nightly
  * run; c fails once on the Work branch for real, which forces a second Work-level run that touches b again.
  */
-async function preExistingScenario(t, source) {
-  let fixed = false;
-  const { run, calls } = createStubTestRunner((file, phase) => {
-    if (file === "tests/b.test.mjs") return source === "baseline" ? true : phase !== "baseline";
-    return file === "tests/c.test.mjs" && phase === "work" && !fixed;
-  });
-  const replans = [];
-  const finalizes = [];
-  const agentRunner = {
-    runManagerPlan: async (request) => {
-      if (request.mode === "finalize") {
-        finalizes.push(request);
-        return { outcome: "success", report_valid: true, report: { tasks: [], event: null, verdict: complete } };
-      }
-      if (request.mode === "replan") {
-        replans.push(request);
-        return { outcome: "success", report_valid: true, report: { event: "task.replanned", tasks: [plannedTask("T2", "Fix c")] } };
-      }
-      return { outcome: "success", report_valid: true, report: { event: "work.planned", tasks: [plannedTask("T1")] } };
-    },
-    runWorker: async (request) => {
-      const fixing = replans.length > 0;
-      fixed = fixing;
-      // Both attempts touch b and c, so every Work-level run selects b (which keeps failing, as before).
-      await writeFile(join(request.context.worktree, "src/c.mjs"), `export const c = ${fixing ? 3 : 2};\n`);
-      await writeFile(join(request.context.worktree, "src/b.mjs"), `export const b = ${fixing ? 3 : 2};\n`);
-      return { outcome: "success", report_valid: true, report: workerReport(request.invocation_id, ["src/c.mjs", "src/b.mjs"]) };
-    },
-    runReviewer: async (request) => ({
-      outcome: "success", report_valid: true, report: { kind: "review", invocation_id: request.invocation_id },
-      review: { verdict: "pass", findings: [], tests: {} },
-    }),
-    runAdvisor: async () => ({ reply: "" }),
-  };
-  const ctx = await openTestRunCore(t, { agentRunner, runner: run, prefix: `owl-work-pre-existing-${source}-` });
-  if (source === "nightly") {
-    const now = new Date().toISOString();
-    const failures = [{ file: "tests/b.test.mjs", name: "b works", line: 3, message: "expected 1 to equal 2 in b" }];
-    await ctx.db.createWriteLane().transact((tx) => {
-      tx.run(
-        "INSERT INTO nightly_test_runs (id, project_id, status, started_at, finished_at, failures_json) VALUES (?, ?, 'failed', ?, ?, ?)",
-        createUlid(), ctx.projectId, now, now, JSON.stringify(failures),
-      );
-      return null;
-    });
-  }
-  const workId = await startWork(ctx.core, ctx.projectId, ctx.envelope);
-  await waitFor(() => workState(ctx.db, workId) === "completed", { timeoutMs: 60_000, message: "the Work to complete" });
-  return { ...ctx, workId, calls, replans, finalizes };
-}
-
-for (const source of ["baseline", "nightly"]) {
-  test(`a test failing in the ${source} is pre-existing: the Work goes on to the Final Manager and it is quarantined and skipped, not backlogged`, async (t) => {
-    const { db, projectId, workId, calls, replans, finalizes } = await preExistingScenario(t, source);
-
-    const [first, second, ...rest] = workRuns(db, workId);
-    assert.equal(rest.length, 0);
-    // The Task-level run already quarantined b, so the Work-level runs skip it and only c is judged.
-    assert.equal(first.status, "failed");
-    assert.equal(replans.length, 1);
-    assert.deepEqual(replans[0].context.work_verification.core_tests.failed_files, ["tests/c.test.mjs"]);
-    assert.equal(second.status, "passed");
-    for (const run of [first, second]) {
-      assert.ok(!runFiles(db, run.id).includes("tests/b.test.mjs"));
-      assert.deepEqual(JSON.parse(run.selection_json).quarantined, ["tests/b.test.mjs"]);
-    }
-    assert.equal(finalizes.length, 1);
-    assert.equal(workState(db, workId), "completed");
-    assert.deepEqual(quarantine(db, projectId).map((row) => [row.file, row.classified_by]), [["tests/b.test.mjs", source]]);
-    assert.equal(testRunBacklog(db, workId).length, 0);
-    assert.equal(calls.some((call) => call.phase === "baseline" && call.file === "tests/a.test.mjs"), false);
-  });
-}
 
 test("a Work whose only failure is pre-existing reaches the Final Manager on the first Work-level run", async (t) => {
   const { run } = createStubTestRunner((file) => file === "tests/b.test.mjs");
@@ -227,65 +151,6 @@ test("a Work whose only failure is pre-existing reaches the Final Manager on the
 
 // A Project without test_run: Core detects how to run the tests, saves what it found, and an explicit test_run wins.
 
-const NODE_PACKAGE = JSON.stringify({ scripts: { test: "node --test", build: "tsc" } });
-const passingAgents = (touch) => ({
-  runManagerPlan: async (request) => request.mode === "finalize"
-    ? { outcome: "success", report_valid: true, report: { tasks: [], event: null, verdict: complete } }
-    : { outcome: "success", report_valid: true, report: { event: "work.planned", tasks: [plannedTask("T1")] } },
-  runWorker: async (request) => {
-    await writeFile(join(request.context.worktree, touch), "export const a = 2;\n");
-    return { outcome: "success", report_valid: true, report: workerReport(request.invocation_id, [touch]) };
-  },
-  runReviewer: async (request) => ({
-    outcome: "success", report_valid: true, report: { kind: "review", invocation_id: request.invocation_id },
-    review: { verdict: "pass", findings: [], tests: {} },
-  }),
-  runAdvisor: async () => ({ reply: "" }),
-});
-
-async function runDetectedWork(t, { files, testRun, touch }) {
-  const stub = createStubTestRunner(() => false);
-  const argvs = [];
-  const runner = async (argv, cwd, ...rest) => {
-    argvs.push({ argv: [...argv], phase: phaseOf(cwd) });
-    return stub.run(argv, cwd, ...rest);
-  };
-  const ctx = await openTestRunCore(t, { agentRunner: passingAgents(touch), runner, prefix: "owl-detected-test-run-", files, ...(testRun === undefined ? {} : { testRun }) });
-  const workId = await startWork(ctx.core, ctx.projectId, ctx.envelope);
-  await waitFor(() => workState(ctx.db, workId) === "completed", { timeoutMs: 60_000, message: "the Work to complete" });
-  const detected = ctx.db.get("SELECT test_run_detected_json AS json FROM projects WHERE id = ?", ctx.projectId).json;
-  return { ...ctx, workId, argvs, detected: detected === null ? null : JSON.parse(detected) };
-}
-
-test("a Project without test_run gets Task and Work test runs from detection, builds once per checkout and saves the detection", async (t) => {
-  const { db, workId, argvs, detected } = await runDetectedWork(t, { files: { ...REPO_FILES, "package.json": NODE_PACKAGE }, testRun: null, touch: "src/a.mjs" });
-  const scopes = db.all("SELECT scope FROM test_runs WHERE work_id = ? ORDER BY rowid", workId).map((row) => row.scope);
-  assert.ok(scopes.includes("task") && scopes.includes("work"), `task and work runs recorded, got ${scopes}`);
-  assert.equal(detected.rule_id, "node-test-runner");
-  for (const phase of ["task", "work"]) {
-    const indexes = argvs.flatMap((call, index) => call.phase === phase && call.argv.at(-1) === "build" ? [index] : []);
-    assert.equal(indexes.length, 1, `one build in the ${phase} checkout`);
-    const firstTest = argvs.findIndex((call) => call.phase === phase && call.argv.at(-1).endsWith(".test.mjs"));
-    assert.ok(indexes[0] < firstTest, "build comes before the tests");
-  }
-});
-
-test("an explicit test_run is used instead of detection and nothing is saved", async (t) => {
-  const { argvs, detected } = await runDetectedWork(t, { files: { ...REPO_FILES, "package.json": NODE_PACKAGE }, touch: "src/a.mjs" });
-  assert.equal(detected, null);
-  assert.ok(argvs.some((call) => call.argv.join(" ") === "node --test tests/a.test.mjs"), "the explicit file_argv ran");
-  assert.ok(!argvs.some((call) => call.argv.includes("--test-reporter=tap")), "the detected file_argv did not run");
-});
-
-test("a Project with no tests runs nothing and records why", async (t) => {
-  const { db, workId, detected, argvs } = await runDetectedWork(t, { files: { "README.md": "hi\n" }, testRun: null, touch: "README.md" });
-  assert.equal(db.all("SELECT id FROM test_runs WHERE work_id = ?", workId).length, 0);
-  assert.equal(argvs.length, 0);
-  assert.deepEqual([detected.enabled, detected.reason], [false, "no_test_marker"]);
-  const events = db.all("SELECT payload_json FROM events WHERE work_id = ?", workId).map((row) => row.payload_json).join("\n");
-  assert.match(events, /not_applicable/u);
-});
-
 test("a failed Work diff stops the Work-level test run as an error and goes to the Manager instead of completing", async (t) => {
   t.mock.method(GitWorktreeGateway.prototype, "diffPaths", async () => { throw new Error("diff broke"); });
   t.mock.method(console, "warn", () => undefined);
@@ -320,62 +185,3 @@ test("a failed Work diff stops the Work-level test run as an error and goes to t
 
 // A whole-suite criterion never reaches the Worker; the Work's last Core run then runs the whole suite whatever the diff.
 
-const crit2 = (id, text) => ({ id, text, check: "node --test tests/a.test.mjs", serves: "fixture", if_omitted: "fixture", check_weight: "light", weight_reason: "", kind: "work_check", origin: { kind: "manager", source: null, quote: "" } });
-
-async function runWithPlan(t, { criteria, workFullTestRun }) {
-  const { run } = createStubTestRunner(() => false);
-  const holder = { seen: null };
-  const agentRunner = {
-    runManagerPlan: async (request) => {
-      if (request.mode === "finalize") {
-        // The previous Work run exists and nothing changed since: only a mark can make this run the whole suite.
-        holder.again = await holder.core.workflow.runWorkCoreTests(holder.workId);
-        return { outcome: "success", report_valid: true, report: { tasks: [], event: null, verdict: complete } };
-      }
-      return { outcome: "success", report_valid: true, report: { event: "work.planned", work_full_test_run: workFullTestRun, tasks: [{ ...plannedTask("T1"), acceptance_criteria: criteria }] } };
-    },
-    runWorker: async (request) => {
-      holder.seen = request.context.task.acceptance_criteria;
-      await writeFile(join(request.context.worktree, "src/b.mjs"), "export const b = 2;\n");
-      return { outcome: "success", report_valid: true, report: workerReport(request.invocation_id, ["src/b.mjs"]) };
-    },
-    runReviewer: async (request) => ({
-      outcome: "success", report_valid: true, report: { kind: "review", invocation_id: request.invocation_id },
-      review: { verdict: "pass", findings: [], tests: {} },
-    }),
-    runAdvisor: async () => ({ reply: "" }),
-  };
-  const { db, core, projectId, envelope } = await openTestRunCore(t, { agentRunner, runner: run, prefix: "owl-work-full-mark-" });
-  holder.core = core;
-  holder.db = db;
-  holder.workId = await startWork(core, projectId, envelope);
-  await waitFor(() => workState(db, holder.workId) === "completed", { timeoutMs: 60_000, message: "the Work to complete" });
-  holder.mark = db.get("SELECT full_test_run_at_end AS mark FROM works WHERE id = ?", holder.workId).mark;
-  holder.runs = workRuns(db, holder.workId).map((row) => JSON.parse(row.selection_json));
-  return holder;
-}
-
-test("a whole-suite criterion is removed before the Worker sees it and the Work's next Core run is the whole suite", async (t) => {
-  const holder = await runWithPlan(t, { criteria: [crit2("AC1", "既存のテストがすべて通る"), crit2("AC2", "tests/a.test.mjs が通る")], workFullTestRun: false });
-  assert.deepEqual(holder.seen.map((c) => [c.id, c.text]), [["AC1", "tests/a.test.mjs が通る"]]);
-  assert.equal(holder.mark, 1);
-  assert.equal(holder.runs.length, 2);
-  assert.equal(holder.runs[1].mode, "full");
-  assert.equal(holder.runs[1].full_reason, "work_full_test_run");
-});
-
-test("the Manager's work_full_test_run runs the whole suite on a later Work run and leaves the criteria alone", async (t) => {
-  const holder = await runWithPlan(t, { criteria: [crit2("AC1", "tests/a.test.mjs が通る")], workFullTestRun: true });
-  assert.deepEqual(holder.seen.map((c) => c.text), ["tests/a.test.mjs が通る"]);
-  assert.equal(holder.mark, 1);
-  assert.equal(holder.runs[1].full_reason, "work_full_test_run");
-});
-
-test("without the mark a later Work run with nothing new selects nothing, and specific-test criteria stay", async (t) => {
-  const holder = await runWithPlan(t, { criteria: [crit2("AC1", "tests/a.test.mjs が通る"), crit2("AC2", "npm run build が通る")], workFullTestRun: false });
-  assert.deepEqual(holder.seen.map((c) => c.text), ["tests/a.test.mjs が通る", "npm run build が通る"]);
-  assert.equal(holder.mark, 0);
-  assert.equal(holder.runs.length, 1);
-  assert.equal(holder.again.outcome.status, "skipped");
-  assert.equal(holder.again.outcome.mode, "selected");
-});

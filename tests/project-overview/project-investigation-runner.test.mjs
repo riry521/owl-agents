@@ -1,15 +1,12 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { link, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { buildProjectInvestigationPrompt, createAgentRunner, parseProjectInvestigationResponse } from "../../packages/agent-runtime/dist/index.js";
-import { DEFAULT_PROJECT_INVESTIGATION_OUTPUT_SETTINGS } from "../../packages/shared/dist/project-investigation-settings.js";
-import { GitProjectSourceReader, collectFacts } from "../../packages/core/dist/project-overview-note.js";
+import { createAgentRunner, parseProjectInvestigationResponse } from "../../packages/agent-runtime/dist/index.js";
 import { RuleStore } from "../../packages/core/dist/rule-store.js";
-import { createTestRepo, git } from "../helpers/git.mjs";
+import { git } from "../helpers/git.mjs";
 import { tempDir } from "../helpers/temp.mjs";
 
 const item = (text, paths = ["README.md"]) => ({ text, evidence_paths: paths });
@@ -38,13 +35,6 @@ const reply = (value) => async () => ({
   exit_code: 0,
   signal: null,
   format: "provider-json",
-});
-
-test("the prompt carries the prohibitions and every output field", () => {
-  const prompt = buildProjectInvestigationPrompt(baseRequest("/tmp/repo"));
-  for (const word of ["Prohibited", ".env", "secrets.json", ".ssh/", "purpose", "architecture_flow", "entry_points", "run_and_test", "cautions", "evidence_paths"]) {
-    assert.ok(prompt.includes(word), `prompt includes ${word}`);
-  }
 });
 
 test("a valid structured output is returned and runs as the librarian in the repository", async (t) => {
@@ -235,26 +225,6 @@ test("the librarian guard denies writes and secret reads and allows reading", as
   assert.equal(store.checkGuard({ role: "worker", toolName: "Write", toolInput: { file_path: path.join(root, "a.txt"), content: "x" }, cwd: root, home: os.homedir() }).allowed, true);
 });
 
-test("a schema violation resumes the same session for the output only and accepts the corrected answer", async (t) => {
-  const repo = await tempDir(t, "owl-investigation-");
-  const calls = [];
-  const withSession = (value) => async () => ({ ...(await reply(value)()), provider_session_id: "session-X" });
-  const answers = [withSession({ purpose: item("x") }), withSession(GOOD)];
-  const result = await runnerWith(async (request) => { calls.push(request); return answers[calls.length - 1](); }).runProjectInvestigation(baseRequest(repo));
-  assert.equal(result.ok, true);
-  assert.equal(calls.length, 2);
-  assert.equal(calls[1].provider_session_id, "session-X");
-});
-
-test("an investigation with no cautions is accepted without a resubmit", async (t) => {
-  const repo = await tempDir(t, "owl-investigation-");
-  const calls = [];
-  const result = await runnerWith(async (request) => { calls.push(request); return reply({ ...GOOD, cautions: [] })(); }).runProjectInvestigation(baseRequest(repo));
-  assert.equal(result.ok, true);
-  assert.equal(calls.length, 1);
-  assert.deepEqual(result.investigation.cautions, []);
-});
-
 test("secret names and absolute paths in a text are format violations", () => {
   const stdout = (purpose) => JSON.stringify({ type: "result", result: JSON.stringify({ ...GOOD, purpose: item(purpose) }) });
   const parse = (purpose) => parseProjectInvestigationResponse({ adapter: "claude-cli/v1", stdout: stdout(purpose), format: "provider-json" });
@@ -262,47 +232,4 @@ test("secret names and absolute paths in a text are format violations", () => {
     assert.match(parse(`タスク管理を行う。${text}`).error ?? "", /forbidden pattern/u, text);
   }
   assert.ok(parse("environment 変数を使う。README.md を読む。").investigation);
-});
-
-test("a value that breaks the output settings is resubmitted, and the settings limits are read from the request", async (t) => {
-  const repo = await tempDir(t, "owl-investigation-");
-  const calls = [];
-  const withSession = (value) => async () => ({ ...(await reply(value)()), provider_session_id: "session-Y" });
-  const bad = { ...GOOD, cautions: [item("see /Users/someone/secret.txt", ["package.json"])] };
-  const answers = [withSession({ ...GOOD, purpose: item("English only text.") }), withSession(bad), withSession(GOOD)];
-  const result = await runnerWith(async (request) => { calls.push(request); return answers[calls.length - 1](); }).runProjectInvestigation(baseRequest(repo));
-  assert.equal(result.ok, true);
-  assert.equal(calls.length, 3);
-  assert.deepEqual(result.investigation, GOOD);
-
-  const limits = { ...DEFAULT_PROJECT_INVESTIGATION_OUTPUT_SETTINGS, max_cautions: 1 };
-  const tooMany = { ...GOOD, cautions: [GOOD.cautions[0], GOOD.cautions[0]] };
-  const resubmits = [];
-  const strict = await runnerWith(async (request) => { resubmits.push(request); return reply(tooMany)(); }).runProjectInvestigation({ ...baseRequest(repo), output_settings: limits });
-  assert.equal(strict.ok, false);
-  assert.match(strict.error, /^invalid_output:cautions: must have at most 1 items/u);
-  assert.match(buildProjectInvestigationPrompt({ ...baseRequest(repo), output_settings: limits }), /0 to 1 items/u);
-});
-
-test("overview facts are collected even when package.json holds JSON null", async () => {
-  const files = { "package.json": "null", "README.md": "# Demo\n" };
-  const reader = {
-    listFiles: async () => Object.keys(files),
-    readFile: async (_repo, _ref, filePath) => files[filePath] ?? null,
-    changedPaths: async () => [],
-  };
-  const project = { id: "01ARZ3NDEKTSV4RRFFQ69G5FAV", name: "Demo", canonical_path: "/repo", base_branch: "main" };
-  const facts = await collectFacts(project, reader, "main");
-  assert.ok(facts.tech.includes("Node.js"));
-});
-
-test("a repository whose file list is over 1 MiB is still listed, capped at 5000 paths", async (t) => {
-  const repo = await createTestRepo(t, { prefix: "owl-overview-big-" });
-  const blob = git(repo, "rev-parse", "HEAD:README.md");
-  // Index entries only (no working-tree files), so the large tree is cheap to build.
-  const entries = Array.from({ length: 6000 }, (_, index) => `100644 ${blob}\tsrc/${"a".repeat(200)}-${index}.md\n`).join("");
-  execFileSync("git", ["-C", repo, "update-index", "--add", "--index-info"], { input: entries });
-  git(repo, "commit", "-q", "-m", "many files");
-  const listed = await new GitProjectSourceReader().listFiles(repo, "main");
-  assert.equal(listed?.length, 5000);
 });

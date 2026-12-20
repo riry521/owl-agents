@@ -231,7 +231,8 @@ export function parseClaudeMcpList(stdout: string): McpServerStatus[] {
 function classifyClaudeStatus(statusText: string): McpServerStatus["status"] {
   const lower = statusText.toLowerCase();
   if (/(?<!dis|not )connected/u.test(lower)) return "ok";
-  if (lower.includes("auth")) return "unverified";
+  // Not "failed": `claude mcp list` skips the check in an untrusted folder, but the non-interactive runs Owl starts there still load these servers.
+  if (lower.includes("auth") || /\bnot checked\b/u.test(lower)) return "unverified";
   if (lower.includes("approval") || lower.includes("pending")) return "skipped";
   return "failed";
 }

@@ -1,7 +1,7 @@
 'use client';
 
 import { Fragment, type FormEvent, useEffect, useRef, useState } from 'react';
-import { getModelSettings, getSettingsView, updateModelSettings, saveIntegration, testIntegration, deleteIntegration, setHybridMode, setChildRunSettings, createProvider, deleteProvider, testProvider, saveProvider, getProviderModels, setProviderModels as setProviderModelsApi, setTypesafeApiKey, setAdvisorPersona, putAdvisorFolders, getAdvisorSendFileDestination, putAdvisorSendFileDestination, putRemakeLimitSettings, putFixerEscalationSettings, putReviewerFixSettings, putAutoRecoverySettings, getKnowledgeStorage, putKnowledgeStorage, setOwnerLanguage, inviteOwnerToSlackChannels, setKnowledgeAutomationSettings, ApiRequestError } from '@/lib/api-client';
+import { getModelSettings, getSettingsView, updateModelSettings, saveIntegration, testIntegration, deleteIntegration, setHybridMode, setChildRunSettings, createProvider, deleteProvider, testProvider, saveProvider, getProviderModels, refreshProviderModels, setProviderModels as setProviderModelsApi, setTypesafeApiKey, setAdvisorPersona, putAdvisorFolders, getAdvisorSendFileDestination, putAdvisorSendFileDestination, putRemakeLimitSettings, putFixerEscalationSettings, putReviewerFixSettings, putAutoRecoverySettings, getKnowledgeStorage, putKnowledgeStorage, setOwnerLanguage, inviteOwnerToSlackChannels, setKnowledgeAutomationSettings, ApiRequestError } from '@/lib/api-client';
 import type { RoleModelSetting, RoleModelSettingInput, IntegrationStatus, ChildRunSettings, ChildRunHarnessChoice, ProviderInfo, SaveProviderPayload, AdvisorFolders, AdvisorSendFileDestination, FileDestinationProvider, RemakeLimitSettings, FixerEscalationSettings, ReviewerFixSettings, AutoRecoverySettings, KnowledgeStorageStatus, KnowledgeAutomationSettingsData, KnowledgeAutomationSettingsInput } from '@/lib/types';
 import { roleDisplayName } from '@/lib/format';
 import { useLocale, type Locale } from '@/lib/i18n';
@@ -175,6 +175,24 @@ export function SettingsView() {
     if (modelsView.data) setProviderModels(modelsView.data);
   }, [modelsView.data]);
 
+  const [refreshingModels, setRefreshingModels] = useState(false);
+  const [refreshModelsNotice, setRefreshModelsNotice] = useState<string | null>(null);
+  async function onRefreshModels() {
+    setRefreshingModels(true);
+    setRefreshModelsNotice(null);
+    try {
+      const { models, failed_providers } = await refreshProviderModels();
+      setProviderModels(models);
+      // Refill the shared provider-models cache so reopening Settings does not show the old list.
+      void modelsView.refresh();
+      if (failed_providers.length > 0) setRefreshModelsNotice(t('settings.refreshModelsFailed', { providers: failed_providers.join(', ') }));
+    } catch {
+      setRefreshModelsNotice(t('settings.providerError'));
+    } finally {
+      setRefreshingModels(false);
+    }
+  }
+
   const providersKey = JSON.stringify(settingsView.data?.providers);
   const hybridKey = JSON.stringify(settingsView.data?.hybrid);
   const childRunsKey = JSON.stringify(settingsView.data?.child_runs);
@@ -342,6 +360,9 @@ export function SettingsView() {
                 {t('settings.modelSettings')}
               </h2>
             </div>
+            <button type="button" className="btn" onClick={onRefreshModels} disabled={refreshingModels} style={{ marginLeft: 'auto', marginRight: '8px' }}>
+              {refreshingModels ? t('settings.refreshingModels') : t('settings.refreshModels')}
+            </button>
             <button type="submit" className="btn btn--primary" disabled={saving} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="M19 21H5a2 2 0 01-2-2V5a2 2 0 012-2h11l5 5v11a2 2 0 01-2 2z"/><path d="M17 21v-8H7v8"/><path d="M7 3v5h8"/></svg>
               {saving ? t('common.saving') : t('common.save')}
@@ -349,6 +370,7 @@ export function SettingsView() {
           </div>
           {saveNotice && <span className="note note--success" style={{ marginBottom: '12px', display: 'block' }}>{saveNotice}</span>}
           {saveError && <div className="error" style={{ marginBottom: '12px' }}>{saveError}</div>}
+          {refreshModelsNotice && <div className="error" style={{ marginBottom: '12px' }}>{refreshModelsNotice}</div>}
 
           <ModelPresetsBar
             savedRoles={savedRoles}

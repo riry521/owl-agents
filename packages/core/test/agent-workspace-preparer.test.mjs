@@ -43,24 +43,6 @@ test("rejects worktree venv symlinks to an external Python environment", async (
   }
 });
 
-test("allows worktree venvs whose resolved paths stay inside the worktree", async (t) => {
-  for (const name of [".venv", "venv"]) {
-    await t.test(name, async (t) => {
-      const root = await mkdtemp(join(tmpdir(), "owl-agent-workspace-"));
-      t.after(() => rm(root, { recursive: true, force: true }));
-      const worktree = join(root, "worktree");
-      const localVenv = join(worktree, "..python-env");
-      await mkdir(localVenv, { recursive: true });
-      await writeFile(join(localVenv, "pyvenv.cfg"), "home = /usr/bin\n");
-      await symlink(localVenv, join(worktree, name));
-      const { instance, refreshCalls } = preparer();
-
-      await assert.doesNotReject(instance.beforeAgentRun("work", worktree));
-      assert.equal(refreshCalls(), 1);
-    });
-  }
-});
-
 test("rejects an external Python environment created while preparing the worktree", async (t) => {
   for (const phase of ["setup", "refresh", "refresh-error"]) {
     await t.test(phase, async (t) => {

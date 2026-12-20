@@ -1,4 +1,8 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
 /** Grace between SIGTERM and SIGKILL when reaping an agent's process group. */
@@ -61,6 +65,91 @@ export function reapProcessGroup(pgid: number | undefined, options: ReapProcessG
     };
     setTimeout(check, Math.min(pollMs, Math.max(1, graceMs)));
   });
+}
+
+/** Environment variable that marks every process an agent run starts, so descendants that left the process group can be found. */
+export const RUN_MARK_ENV = "OWL_RUN_MARK";
+
+/** Pids (same user, not this process) whose environment carries `mark`. Empty where `ps` cannot show environments. */
+function findMarkedPids(mark: string): Promise<number[]> {
+  const uid = process.getuid?.();
+  if (process.platform === "win32" || uid === undefined) return Promise.resolve([]);
+  const flag = process.platform === "darwin" ? "-E" : "e";
+  const needle = new RegExp(`(?:^|\\s)${RUN_MARK_ENV}=${mark}(?:\\s|$)`, "u");
+  return new Promise((resolve) => {
+    execFile("ps", [flag, "-ww", "-u", String(uid), "-o", "pid=,command="], { maxBuffer: 64 * 1024 * 1024 }, (error, stdout) => {
+      if (error) { resolve([]); return; }
+      const pids: number[] = [];
+      for (const line of stdout.split("\n")) {
+        const pid = Number(/^\s*(\d+)\s/u.exec(line)?.[1]);
+        if (pid > 1 && pid !== process.pid && needle.test(line)) pids.push(pid);
+      }
+      resolve(pids);
+    });
+  });
+}
+
+/** Pids (same user, not this process) whose working directory is `dir` or inside it. Finds apps such as Chrome that hide their environment from `ps`. */
+function findPidsByCwd(dir: string): Promise<number[]> {
+  const uid = process.getuid?.();
+  if (process.platform === "win32" || uid === undefined) return Promise.resolve([]);
+  try { dir = realpathSync(dir); } catch { return Promise.resolve([]); } // lsof reports resolved paths (/tmp -> /private/tmp)
+  const prefix = dir.endsWith("/") ? dir : `${dir}/`;
+  return new Promise((resolve) => {
+    execFile("lsof", ["-a", "-d", "cwd", "-u", String(uid), "-FpRn"], { maxBuffer: 64 * 1024 * 1024 }, (error, stdout) => {
+      if (error && !stdout) { resolve([]); return; }
+      const pids: number[] = [];
+      let pid = 0;
+      let ppid = 0;
+      for (const line of stdout.split("\n")) {
+        if (line.startsWith("p")) pid = Number(line.slice(1));
+        else if (line.startsWith("R")) ppid = Number(line.slice(1));
+        // Direct children of this process (git, test runners Core starts after the session) are never the run's leftovers.
+        else if (line.startsWith("n") && pid > 1 && pid !== process.pid && ppid !== process.pid && (line.slice(1) === dir || line.slice(1).startsWith(prefix))) pids.push(pid);
+      }
+      resolve(pids);
+    });
+  });
+}
+
+export interface RunSandbox<E> {
+  /** The environment to start the agent with: the mark and a per-run TMPDIR added. */
+  readonly env: E & Record<string, string>;
+  /** Reaps the process group, then every marked process outside it (SIGTERM, grace, SIGKILL), then removes the TMPDIR. Never throws. */
+  reap(pgid: number | undefined, options?: ReapProcessGroupOptions): Promise<void>;
+}
+
+/**
+ * Gives one agent run a unique mark and its own TMPDIR (under `tmpRoot`), and a `reap` that cleans up everything the run left.
+ * `ownedCwd` is a directory only this run uses (a Task worktree): processes working inside it are reaped too, because apps
+ * like Chrome do not show the mark. Never pass a shared directory.
+ */
+export function createRunSandbox<E extends Record<string, string | undefined>>(env: E, options: { readonly tmpRoot?: string; readonly ownedCwd?: string } = {}): RunSandbox<E> {
+  const mark = randomUUID();
+  const dir = mkdtempSync(join(options.tmpRoot ?? tmpdir(), "owl-run-"));
+  const find = async (): Promise<number[]> => {
+    const found = new Set(await findMarkedPids(mark));
+    if (options.ownedCwd) for (const pid of await findPidsByCwd(options.ownedCwd)) found.add(pid);
+    return [...found];
+  };
+  const reap = async (pgid: number | undefined, options: ReapProcessGroupOptions = {}): Promise<void> => {
+    try {
+      await reapProcessGroup(pgid, options);
+      const graceMs = Math.max(0, options.graceMs ?? PROCESS_GROUP_REAP_GRACE_MS);
+      const pollMs = Math.max(1, options.pollMs ?? POLL_INTERVAL_MS);
+      let pids = await find();
+      for (const pid of pids) try { process.kill(pid, "SIGTERM"); } catch { /* gone */ }
+      const deadline = Date.now() + graceMs;
+      while (pids.length > 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, pollMs));
+        // Only the pids found first are killed: processes Core starts later in the same directory must survive.
+        pids = pids.filter((pid) => isPidAlive(pid, { epermAlive: false }));
+      }
+      for (const pid of pids) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+    } catch { /* cleanup must not change the run's result */ }
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
+  };
+  return { env: { ...env, [RUN_MARK_ENV]: mark, TMPDIR: dir } as E & Record<string, string>, reap };
 }
 
 /** Appends `text` to `current`, keeping only the last `cap` bytes without splitting a UTF-8 code point. The one tail-keeping rule for captured process output. */

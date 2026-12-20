@@ -39,6 +39,7 @@ export function normalizeAutoRecovery(value) {
       reason: text(item.reason),
       keeps: text(item.keeps),
       at: text(item.at),
+      method: text(item.method),
     })),
   };
 }

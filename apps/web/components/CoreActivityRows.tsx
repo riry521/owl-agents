@@ -1,7 +1,7 @@
 import type { CoreActivity } from '@/lib/types';
 import type { TFunction } from '@/lib/i18n';
 // Relative on purpose: the node component tests stub the `@/` modules.
-import { commandText, elapsedParts } from '../lib/core-activity.mjs';
+import { elapsedParts } from '../lib/core-activity.mjs';
 
 interface CoreActivityRowsProps {
   activities: CoreActivity[];
@@ -29,7 +29,6 @@ export function CoreActivityRows({ activities, workNumber, now, t }: CoreActivit
               <div className="row__sub">
                 {[
                   workNumber === null ? null : t('work.numberLabel', { number: String(workNumber) }),
-                  commandText(a.command),
                   sinceStart && t('work.coreActivity.elapsed', { elapsed: sinceStart }),
                   sinceOutput && t('work.coreActivity.lastOutput', { elapsed: sinceOutput }),
                 ].filter(Boolean).join(' · ')}

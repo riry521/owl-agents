@@ -57,14 +57,10 @@ test("dependencies are summarised by default and the full report is read through
   assert.equal(full.verification.evidence, "FULL-ONLY-EVIDENCE");
 });
 
-test("the summary length follows the setting passed in", async (t) => {
+test("the summary length follows the setting passed in and the role budget given to ContextBuilder", async (t) => {
   const { db, root, main } = await seededDependency(t);
   assert.equal(dependencyContext(db, main, root, 50).dependency_reports[0].work_done.length, 50);
   assert.equal(dependencyContext(db, main, root, 5000).dependency_reports[0].work_done, LONG);
-});
-
-test("the role budget given to ContextBuilder sets how far the dependency summary is cut", async (t) => {
-  const { db, root, main } = await seededDependency(t);
   const taskRow = db.get("SELECT * FROM tasks WHERE id = ?", main);
   const budget = (n) => { const b = { dependency_summary_max_chars: n }; return { worker: b, designer: b, reviewer: b }; };
   const summary = async (n) => (await new ContextBuilder(db, root, {}, () => budget(n)).buildWorkerContext("worker", taskRow.work_id, main, taskRow)).dependency_reports[0].work_done;

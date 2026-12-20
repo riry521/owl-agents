@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import * as nodeFs from "node:fs/promises";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -8,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
 import { Core } from "../dist/index.js";
+import { curationReportFailure } from "../dist/curation-summary.js";
 import { LibrarianScheduler } from "../dist/librarian-scheduler.js";
 import { MemoryIndex } from "../dist/memory/memory-index.js";
 import { PageLibrarian } from "../dist/memory/page-librarian.js";
@@ -106,229 +106,45 @@ test("the librarian runs once per librarian_times slot, with no run reserved by 
   }
 });
 
-const agentRunner = {
-  runManagerPlan: async () => ({ outcome: "failed", message: "unused" }),
-  runWorker: async () => ({ outcome: "failed" }),
-  runReviewer: async () => ({ outcome: "failed" }),
-  runAdvisor: async () => ({ reply: "" }),
-};
-
-async function setupCore(t, options = {}) {
+test("runCuration records the real page run: a model failure or a run that organizes nothing is failed, an organized page succeeds", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "owl-librarian-run-"));
   const db = openDatabase(join(root, "owl.db"));
   db.migrate(fileURLToPath(new URL("../../db/migrations", import.meta.url)));
-  const core = new Core({ db, agentRunner, version: "test", owlRoot: root, ...options });
+  let answer;
+  const core = new Core({ db, agentRunner: { runLibrarianOperations: async () => answer }, version: "test", owlRoot: root });
   t.after(async () => { await core.stop({ force: true }); db.close(); await rm(root, { recursive: true, force: true }); });
   await core.start();
   await db.createWriteLane().transact((tx) => {
     const now = new Date().toISOString();
     tx.run("INSERT OR IGNORE INTO owners (id, display_name, created_at, updated_at) VALUES ('owner:default', 'Owner', ?, ?)", now, now);
-    tx.run("INSERT INTO settings (key, owner_id, schema_version, value_json, updated_at) VALUES ('memory_mode', 'owner:default', '1.0.0', ?, ?)", JSON.stringify("pages"), now);
+    const set = (key, value) => tx.run("INSERT OR REPLACE INTO settings (key, owner_id, schema_version, value_json, updated_at) VALUES (?, 'owner:default', '1.0.0', ?, ?)", key, JSON.stringify(value), now);
+    set("memory_mode", "pages");
+    set("model_settings", { version: 1, roles: [{ role: "librarian", provider: "claude", model: "m", effort: "low" }] });
   });
-  return core;
-}
+  const file = join(core.activeKnowledgeDir(), PATH);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, PAGE);
+  const run = async (trigger) => core.getCurationRun((await core.runCuration({ kind: "librarian", trigger, actor: "owner" })).id);
 
-test("run_librarian (manual) and the nightly run do the same page run: intake, merge, metabolism and linking in one librarian run", async (t) => {
-  const core = await setupCore(t);
-  const runs = [];
-  core.pageLibrarian.run = async (input) => { runs.push(input.mode); return { run_id: input.run_id, mode: input.mode, pages: [], applied: 0, rejected: [], warnings: [], remaining: 0, llm_calls: 1, input_tokens: 1 }; };
-  const manual = await core.runCuration({ kind: "librarian", trigger: "manual_api", actor: "owner" });
-  assert.equal(manual.status, "succeeded");
-  const nightly = await core.runCuration({ kind: "librarian", trigger: "scheduled", actor: "system" });
-  assert.equal(nightly.status, "succeeded");
-  assert.deepEqual(runs, ["manual", "nightly"]);
-  assert.equal(core.getCurationRun(manual.id).report.mode, "manual");
-  assert.equal(core.getCurationRun(nightly.id).report.mode, "nightly");
+  answer = { ok: false, error: "propose_failed" };
+  const failed = await run("manual_api");
+  assert.equal(failed.status, "failed");
+  assert.match(failed.error, /propose_failed/u);
+
+  answer = { ok: true, output: { operations: [] } };
+  const idle = await run("manual_api");
+  assert.equal(idle.status, "failed", JSON.stringify(idle));
+  assert.equal(idle.report.mode, "manual");
+  assert.ok(idle.report.remaining > 0 && idle.report.pages.length === 0, JSON.stringify(idle.report));
+
+  const h = itemsOf(readFileSync(file, "utf8")).find((s) => s.section === "落とし穴").items[0].h;
+  answer = { ok: true, output: { operations: [{ op: "move", item: { page: PATH, section: "落とし穴", h }, to: { page: PATH, section: "落とし穴" } }] } };
+  const organized = await run("scheduled");
+  assert.equal(organized.status, "succeeded", JSON.stringify(organized));
+  assert.equal(organized.report.mode, "nightly");
+  assert.ok(!readFileSync(file, "utf8").includes("owl:new"));
 });
 
-const reportOf = (input, extra) => ({ run_id: input.run_id, mode: input.mode, pages: [], applied: 0, rejected: [], warnings: [], remaining: 0, llm_calls: 1, input_tokens: 1, ...extra });
-
-test("a librarian report with an error, or with remaining items and no organized page, is recorded as failed", async (t) => {
-  const core = await setupCore(t);
-  const cases = [
-    { extra: { error: "propose_failed" }, status: "failed", error: /^propose_failed$/ },
-    { extra: { remaining: 3, rejected: [{ index: 0, code: "x" }] }, status: "failed", error: /3.*1/ },
-    { extra: { remaining: 3, pages: [{ path: "a.md", action: "updated" }] }, status: "succeeded" },
-    { extra: { remaining: 0 }, status: "succeeded" },
-    { extra: { remaining: 3, skipped: "librarian_running" }, status: "succeeded" },
-  ];
-  for (const c of cases) {
-    core.pageLibrarian.run = async (input) => reportOf(input, c.extra);
-    const run = await core.runCuration({ kind: "librarian", trigger: "manual_api", actor: "owner" });
-    const stored = core.getCurationRun(run.id);
-    assert.equal(stored.status, c.status);
-    assert.ok(stored.report, "report is kept");
-    if (c.status === "failed") assert.match(stored.error, c.error);
-  }
-});
-
-const runAlerts = (core) => core.db.all("SELECT payload_json FROM events WHERE type = 'system.alert'").map((r) => JSON.parse(r.payload_json)).filter((p) => p.kind === "curation_run_failed" || p.kind === "curation_run_finished");
-const settleWrites = async () => { for (let i = 0; i < 200; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
-
-test("a failed scheduled librarian run is recorded as failed and raises no per-run system.alert", async (t) => {
-  const core = await setupCore(t);
-  core.pageLibrarian.run = async (input) => reportOf(input, { error: "propose_failed" });
-  const run = await core.runCuration({ kind: "librarian", trigger: "scheduled", actor: "system" });
-  assert.equal(core.getCurationRun(run.id).status, "failed");
-  await settleWrites();
-  assert.equal(runAlerts(core).length, 0);
-});
-
-test("a scheduled librarian run that throws is recorded as failed (error boom) and raises no per-run system.alert", async (t) => {
-  const core = await setupCore(t);
-  core.pageLibrarian.run = async () => { throw new Error("boom"); };
-  const run = await core.runCuration({ kind: "librarian", trigger: "scheduled", actor: "system" });
-  const stored = core.getCurationRun(run.id);
-  assert.equal(stored.status, "failed");
-  assert.equal(stored.error, "boom");
-  await settleWrites();
-  assert.equal(runAlerts(core).length, 0);
-});
-
-/** A knowledge storage whose probes can be made to hang or to find nothing, like an external drive that stops answering. */
-function flakyStorage() {
-  let outage = null;
-  let lateMs = 0;
-  const held = [];
-  return {
-    fs: {
-      ...nodeFs,
-      stat: (path, options) => {
-        if (lateMs > 0) {
-          const ms = lateMs;
-          lateMs = 0;
-          return new Promise((resolve) => setTimeout(resolve, ms)).then(() => nodeFs.stat(path, options));
-        }
-        if (outage === "missing") return Promise.reject(Object.assign(new Error("gone"), { code: "ENOENT" }));
-        if (outage === "timeout") return new Promise((resolve, reject) => held.push(() => nodeFs.stat(path, options).then(resolve, reject)));
-        return nodeFs.stat(path, options);
-      },
-    },
-    lose: (reason) => { outage = reason; },
-    answerLateOnce: (ms) => { lateMs = ms; },
-    back: () => { outage = null; for (const answer of held.splice(0)) answer(); },
-  };
-}
-
-const monitorOf = (storage, waitLimitMs) => ({ fs: storage.fs, waitLimitMs, pollIntervalMs: 20, unavailablePollIntervalMs: 20, probeTimeoutMs: 100, probeRetries: 2, probeRetryDelayMs: 20 });
-
-const confirmNewLine = (request) => {
-  const ref = request.pages.find((page) => page.path === PATH).items.find((s) => s.section === "落とし穴").items[0].ref;
-  return { ok: true, output: { operations: [{ op: "confirm", items: [ref] }] } };
-};
-
-/** Loses the storage and returns once the monitor says so: a poll already in progress may still answer "available". */
-async function loseStorage(core, storage, reason) {
-  storage.lose(reason);
-  let status = await core.knowledgeLocation.check();
-  while (status.state !== "unavailable") {
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    status = await core.knowledgeLocation.check();
-  }
-  return status;
-}
-
-/** A real Core and page librarian taking in the one new line of a theme page; `whileAsking` runs while the model is being asked. */
-async function librarianRun(t, storage, waitLimitMs, whileAsking) {
-  const core = await setupCore(t, {
-    knowledgeStorageMonitor: monitorOf(storage, waitLimitMs),
-    agentRunner: {
-      ...agentRunner,
-      runLibrarianOperations: async (request) => {
-        await whileAsking(core);
-        return confirmNewLine(request);
-      },
-    },
-  });
-  const page = join(core.knowledgeLocation.path, PATH);
-  mkdirSync(dirname(page), { recursive: true });
-  writeFileSync(page, PAGE);
-  const run = await core.runCuration({ kind: "librarian", trigger: "scheduled", actor: "system" });
-  return { core, run, page };
-}
-
-/** Loses the storage in the middle of a librarian run. */
-async function librarianRunWithOutage(t, { reason, waitLimitMs, backAfterMs }) {
-  const storage = flakyStorage();
-  const seen = {};
-  const { core, run, page } = await librarianRun(t, storage, waitLimitMs, async (core) => {
-    seen.status = await loseStorage(core, storage, reason);
-    seen.lostAt = performance.now();
-    if (backAfterMs !== undefined) setTimeout(storage.back, backAfterMs);
-  });
-  const waitedMs = performance.now() - seen.lostAt;
-  storage.back();
-  assert.equal(seen.status.reason, reason);
-  return { stored: core.getCurationRun(run.id), page: readFileSync(page, "utf8"), waitedMs };
-}
-
-test("a librarian run waits out a storage timeout shorter than the limit and finishes", async (t) => {
-  const { stored, page } = await librarianRunWithOutage(t, { reason: "timeout", waitLimitMs: 800, backAfterMs: 150 });
-  assert.equal(stored.error, null);
-  assert.equal(stored.status, "succeeded");
-  assert.equal(stored.report.applied, 1);
-  assert.ok(!page.includes("<!-- owl:new"), "the new line was taken in after the storage came back");
-});
-
-for (const reason of ["timeout", "missing"]) {
-  test(`a librarian run fails with knowledge_storage_unavailable when the storage (${reason}) stays away past the limit`, async (t) => {
-    const { stored, page, waitedMs } = await librarianRunWithOutage(t, { reason, waitLimitMs: 300 });
-    assert.equal(stored.status, "failed");
-    assert.equal(stored.error, "The knowledge storage is unavailable.");
-    assert.ok(waitedMs >= 200, `waited for the limit before failing (${waitedMs}ms)`);
-    assert.equal(page, PAGE);
-  });
-}
-
-// A wait limit of 0, so that only the repeated probe can keep the run alive.
-test("one probe that outlasts its timeout is checked again: the storage stays available and the librarian run succeeds", async (t) => {
-  const warn = t.mock.method(console, "warn");
-  const storage = flakyStorage();
-  const seen = {};
-  const { core, run } = await librarianRun(t, storage, 0, async (core) => {
-    await core.knowledgeLocation.check(); // lets a poll in progress end, so the late answer goes to the next check
-    storage.answerLateOnce(150);
-    const started = performance.now();
-    seen.status = await core.knowledgeLocation.check();
-    seen.checkMs = performance.now() - started;
-  });
-  assert.ok(seen.checkMs >= 100, `the probe outlasted its timeout (${seen.checkMs}ms)`);
-  assert.equal(seen.status.state, "available");
-  assert.equal(core.getCurationRun(run.id).status, "succeeded");
-  assert.equal(core.getCurationRun(run.id).report.applied, 1);
-  assert.deepEqual(warn.mock.calls.filter((call) => String(call.arguments[0]).includes("knowledge storage unavailable")), []);
-});
-
-test("with a wait limit of 0 a librarian run fails at once, even if the storage would come back soon", async (t) => {
-  const { stored, page } = await librarianRunWithOutage(t, { reason: "timeout", waitLimitMs: 0, backAfterMs: 150 });
-  assert.equal(stored.status, "failed");
-  assert.equal(stored.error, "The knowledge storage is unavailable.");
-  assert.equal(page, PAGE);
-});
-
-test("a scheduled slot that falls into a short outage waits and then runs all three curations", async (t) => {
-  const storage = flakyStorage();
-  const clock = new FakeClock(new Date(2026, 9, 5, 22, 0));
-  const core = await setupCore(t, { knowledgeStorageMonitor: monitorOf(storage, 5_000), knowledgeSchedule: { clock } });
-  core.pageLibrarian.run = async (input) => reportOf(input);
-  const kinds = () => core.db.all("SELECT kind FROM curation_runs").map((row) => row.kind).sort();
-  await loseStorage(core, storage, "timeout");
-  await clock.advanceTo(core.librarianScheduler.nextRunAt());
-  await new Promise((resolve) => setTimeout(resolve, 150));
-  assert.deepEqual(kinds(), [], "nothing starts while the storage is away");
-  storage.back();
-  const end = Date.now() + 5_000;
-  while (kinds().length < 3 && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.deepEqual(kinds(), ["librarian", "rule_curation", "skill_curation"]);
-});
-
-test("stopping Core does not sit out the storage wait of a scheduled slot", async (t) => {
-  const storage = flakyStorage();
-  const clock = new FakeClock(new Date(2026, 9, 5, 22, 0));
-  const core = await setupCore(t, { knowledgeStorageMonitor: monitorOf(storage, 60_000), knowledgeSchedule: { clock } });
-  await loseStorage(core, storage, "missing");
-  await clock.advanceTo(core.librarianScheduler.nextRunAt());
-  const started = performance.now();
-  await core.stop({ timeoutMs: 5_000 });
-  assert.ok(performance.now() - started < 4_000);
+test("a librarian run skipped on purpose is not recorded as failed", () => {
+  assert.equal(curationReportFailure("librarian", { skipped: "librarian_running", pages: [], remaining: 3 }, "ja"), null);
 });

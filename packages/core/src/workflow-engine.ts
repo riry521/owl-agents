@@ -20,9 +20,9 @@ import { pendingReportResubmit, reportResubmitLimit } from "./report-resubmit";
 import { PROCESS_WAIT_EVENT, validatePendingProcess, validatePrerequisiteSpec, type PrerequisiteSpec } from "@owl/shared/prerequisite";
 import { ACCEPTANCE_DEFECT_EVENT, ACCEPTANCE_DEFECT_VERDICT, normalizeAcceptanceDefects, workerAcceptanceDefects, type AcceptanceDefect, type AcceptanceDefectSource } from "@owl/shared/acceptance-defect";
 import type { RuleStore } from "./rule-store";
-import { appendEventInTransaction, applyReplanInTransaction, assertTaskDependencyGraph, cascadeDependencyFailureInTransaction, createTaskPlanInTransaction, isTerminalTaskState, openRemakeLimitDecisionInTransaction, openTestEnvironmentDecisionInTransaction, reduceTaskInTransaction, reduceWorkInTransaction, stopTaskForNoProgressInTransaction, type ReplanApplyGuard, type ReplanApplyResult } from "./state-reducer";
+import { appendEventInTransaction, applyReplanInTransaction, assertTaskDependencyGraph, cascadeDependencyFailureInTransaction, createTaskPlanInTransaction, isTerminalTaskState, openRemakeLimitDecisionInTransaction, openTestEnvironmentDecisionInTransaction, reduceTaskInTransaction, reduceWorkInTransaction, stopTaskForNoProgressInTransaction, acceptanceDefectRoute, type ReplanApplyGuard, type ReplanApplyResult } from "./state-reducer";
 import { lineageReviewHistory, lineageRootOf, recordTaskChangeMeasurementInTransaction } from "./task-lineage";
-import { autoRecoveryCountsOfWork, criteriaRelaxationsOfWork, recordAutoRecoveryInTransaction, startAutoRecoveryInTransaction, transientRecoveryResumeAt } from "./auto-recovery";
+import { autoRecoveryCountsOfWork, criteriaRelaxationsOfWork, owlDecisionLines, recordAutoRecoveryInTransaction, startAutoRecoveryInTransaction, transientRecoveryResumeAt } from "./auto-recovery";
 import { progressGuard } from "./progress-guard";
 import { storedSettingJson } from "./settings-store";
 import { HYBRID_MODE_SETTINGS_KEY } from "./types";
@@ -46,7 +46,7 @@ import { clearPausedReviewerWait, readPausedReviewerWait, recordPausedReviewerWa
 import { listProcesses } from "./subagent-watcher.js";
 import { evaluateWorkerCompletion, goalOnlyShortfallReport, observedSubagentsNeedingIntegration, type ObservedSubagent, type WorkerChild } from "./task-completion-gate.js";
 import { isNonBlankReason, type GoalShortfall } from "@owl/shared/acceptance-criteria";
-import { goalCriterionIds, goalShortfallsFromReport, goalShortfallsOfWork, recordTaskGoalShortfalls, replaceTaskGoalShortfalls } from "./goal-shortfalls.js";
+import { goalCriterionIds, goalShortfallsFromReport, goalShortfallsOfWork, recordTaskGoalShortfalls, replaceTaskGoalShortfalls, withCoreLoweredGoals } from "./goal-shortfalls.js";
 import { NO_CORE_ACTIVITY, type CoreActivityReporter } from "./core-activity.js";
 import { coreTestRunBrief, type CoreTestRunOutcome } from "./core-test-run.js";
 import { type TestRunSettings } from "@owl/shared/test-run-settings";
@@ -1066,6 +1066,7 @@ export class WorkflowEngine {
       completed_at: completedAt,
       duration_ms: durationMs,
       criteria_relaxations: criteriaRelaxationsOfWork(this.db, workId),
+      owl_decision_lines: owlDecisionLines(this.db, workId, ownerLanguage(this.db)),
       auto_recoveries: autoRecoveryCountsOfWork(this.db, workId),
       goal_shortfalls: goalShortfallsOfWork(this.db, workId) as unknown as JsonObject[],
     };
@@ -1513,10 +1514,10 @@ export class WorkflowEngine {
     });
   }
 
-  /** The Task's criteria as stored; the report's own requirement is never used to tell required from goal. */
+  /** The Task's criteria as stored, with those Core lowered to goals read as goals; the report's own requirement is never used to tell required from goal. */
   private storedCriteriaOf(taskId: string): StoredAcceptanceCriterion[] {
-    const row = this.db.get<{ acceptance_criteria_json: string | null; acceptance: string | null }>("SELECT acceptance_criteria_json, acceptance FROM tasks WHERE id = ?", taskId);
-    return readStoredAcceptanceCriteria(row?.acceptance_criteria_json, row?.acceptance ?? "");
+    const row = this.db.get<{ acceptance_criteria_json: string | null; acceptance: string | null; goal_shortfalls_json: string | null }>("SELECT acceptance_criteria_json, acceptance, goal_shortfalls_json FROM tasks WHERE id = ?", taskId);
+    return withCoreLoweredGoals(readStoredAcceptanceCriteria(row?.acceptance_criteria_json, row?.acceptance ?? ""), row?.goal_shortfalls_json).criteria;
   }
 
   /**
@@ -1534,6 +1535,39 @@ export class WorkflowEngine {
       outcome: "success",
       report: { ...report, result: "success", verification: { ...verification, status: "passed" } },
       report_corrections: [...(result.report_corrections ?? []), { rule: "goal_only_unmet", from_result: String(report.result), to_result: "success" }],
+    };
+  }
+
+  /**
+   * A report whose only open criteria are unverifiable, after the Manager's repairs of those criteria are used up: Core records them as
+   * goal shortfalls (with the Worker's reason) and the Task goes on as a success, instead of opening a Decision about a condition no
+   * Task can prove. Not lifted when automatic repair is off (the Owner chose to be asked), with an external_blocker, pending_process or
+   * needs_replanning, or when any other criterion is still open.
+   */
+  private liftExhaustedUnverifiable(taskId: string, result: AgentRunResult): { result: AgentRunResult; shortfalls: GoalShortfall[] } | null {
+    const report = result.report;
+    if (!report || result.report_valid !== true || (result.outcome !== "success" && result.outcome !== "partial")) return null;
+    if (report.result !== "partial" || report.pending_process != null || report.external_blocker != null || report.needs_replanning === true) return null;
+    const verification = report.verification as JsonObject | undefined;
+    const acceptance = Array.isArray(verification?.acceptance) ? verification.acceptance as JsonObject[] : [];
+    const defects = workerAcceptanceDefects(report);
+    if (defects.length === 0 || acceptance.some((item) => item.status !== "passed" && item.status !== "goal_unmet" && item.status !== "unverifiable")) return null;
+    if (acceptanceDefectRoute(this.db, taskId) !== "exhausted") return null;
+    const texts = new Map(this.storedCriteriaOf(taskId).map((criterion) => [criterion.id, criterion.text]));
+    const shortfalls: GoalShortfall[] = defects.map((defect) => ({ criterion_id: defect.criterion_id, text: texts.get(defect.criterion_id) ?? defect.criterion, reason: defect.reason.trim(), source: "worker" as const }));
+    if (shortfalls.some((entry) => !isNonBlankReason(entry.reason))) return null;
+    const { failure_class: _failureClass, error_key: _errorKey, retry_allowed: _retryAllowed, ...rest } = result;
+    const lifted = acceptance.map((item) => item.status === "unverifiable"
+      ? { ...item, status: "goal_unmet", shortfall_reason: shortfalls.find((entry) => entry.criterion_id === item.criterion_id)?.reason, unverifiable_reason: null }
+      : item);
+    return {
+      result: {
+        ...rest,
+        outcome: "success",
+        report: { ...report, result: "success", verification: { ...verification, status: "passed", acceptance: lifted } },
+        report_corrections: [...(result.report_corrections ?? []), { rule: "unverifiable_exhausted_to_goal", from_result: "partial", to_result: "success" }],
+      },
+      shortfalls,
     };
   }
 
@@ -1666,6 +1700,8 @@ export class WorkflowEngine {
     if (this.stopping) return;
     if (await this.closeAbandonedWorkerRun(workId, taskId, agentRunId)) return;
     result = this.liftGoalOnlyShortfall(taskId, result);
+    const unverifiableGoals = this.liftExhaustedUnverifiable(taskId, result);
+    if (unverifiableGoals) result = unverifiableGoals.result;
     this.recordSkillFeedback(agentRunId, result.skill_feedback);
     await this.recordReportCorrections(workId, taskId, agentRunId, result.report_corrections);
     // Every outcome below stores the tokens the Worker spent.
@@ -1784,7 +1820,7 @@ export class WorkflowEngine {
         });
         return;
       }
-      const goalShortfalls = goalShortfallsFromReport(result.report, this.storedCriteriaOf(taskId));
+      const goalShortfalls = [...goalShortfallsFromReport(result.report, this.storedCriteriaOf(taskId)), ...(unverifiableGoals?.shortfalls ?? [])];
       await this.writeLane.write({
         mutateState: (transaction: CoreWriteLaneTransaction) => {
           const reduced = reduceTaskInTransaction(transaction, taskId, {
@@ -2552,6 +2588,7 @@ export class WorkflowEngine {
     const absoluteClaims = hasProject ? [] : claimedChanges.filter((change) => isAbsolute(change.file)).map((change) => change.file);
     const externalFiles = absoluteClaims.length === 0 ? [] : [...await (this.externalOutputs?.(workId, absoluteClaims) ?? [])];
     const { limits } = settings;
+    const reportedChecks = (report.verification as { checks?: unknown } | undefined)?.checks;
     const checks = hasProject && root !== null ? await this.runCheckCommands(workId, task, root) : [];
     if (checks.some((check) => check.passed !== true)) {
       const failed = checks.find((check) => check.passed !== true);
@@ -2572,6 +2609,7 @@ export class WorkflowEngine {
         removedTests,
         claimedChanges,
         externalFiles,
+        reportedChecks: Array.isArray(reportedChecks) ? reportedChecks : [],
         spec,
         settings,
         mode,
@@ -3057,7 +3095,7 @@ export class WorkflowEngine {
       return;
     }
     const record = reviewerFixRecord({
-      outcome: "not_allowed", reason: "reviewer_aborted", limits: fix.limits ?? { max_changed_lines: 0, max_changed_files: 0 },
+      outcome: "not_allowed", reason: "no_fix_report", limits: fix.limits ?? { max_changed_lines: 0, max_changed_files: 0 },
       measured: { changed_lines: 0, changed_files: 0 }, files: [], fixes: [], tests: null, revert: { verified: false },
     });
     await this.failReviewerFixRestore(workId, taskId, reviewRound, fix.agentRunId, record, restored.message).catch((error: unknown) => {
@@ -3324,7 +3362,7 @@ export class WorkflowEngine {
           review_round: reviewRound,
           fix_snapshot: prepared.snapshot ? { head: prepared.snapshot.head, tree: prepared.snapshot.tree } : null,
           fix_permit: prepared.permit
-            ? { max_changed_lines: prepared.permit.limits.max_changed_lines, max_changed_files: prepared.permit.limits.max_changed_files, editable_files: [...prepared.permit.editable_files] }
+            ? { limits: { max_changed_lines: prepared.permit.limits.max_changed_lines, max_changed_files: prepared.permit.limits.max_changed_files }, editable_files: [...prepared.permit.editable_files] }
             : null,
           fix_permit_reason: prepared.reason,
         },
@@ -3536,7 +3574,9 @@ export class WorkflowEngine {
         throw validationError("The Reviewer reported acceptance_defect without acceptance_defects.", { task_id: taskId, agent_run_id: reviewerAgentRunId }, { code: "workflow.reviewer_acceptance_defects_missing", values: { field: "acceptance_defects", task_id: taskId, agent_run_id: reviewerAgentRunId } });
       }
       // A goal never stops the Task: its defects become shortfalls, and only required defects take the Manager route.
-      const requiredDefects = defects.filter((defect) => !goalIds.has(defect.criterion_id));
+      // Once the Manager's repairs are used up (route exhausted) a required defect is a shortfall too: a Decision would only ask the Owner about a condition no Task can prove.
+      const exhausted = acceptanceDefectRoute(this.db, taskId) === "exhausted";
+      const requiredDefects = exhausted ? [] : defects.filter((defect) => !goalIds.has(defect.criterion_id));
       if (requiredDefects.length > 0) {
         await this.reportAcceptanceDefect({ workId, taskId, source: "reviewer", agentRunId: reviewerAgentRunId, defects: requiredDefects, report: null, usage: usagePayload(result.usage) });
         return;
@@ -3594,7 +3634,7 @@ export class WorkflowEngine {
           taskId,
           verdict,
           JSON.stringify(findings),
-          JSON.stringify({ report, review: storedReview }),
+          JSON.stringify({ report, review: reviewerFix ? { ...storedReview, reviewer_fix: reviewerFix } : storedReview }),
           utcNow(),
         );
         const agentUpdateChanges = setAgentRunStatus(transaction, reviewerAgentRunId, "completed", {

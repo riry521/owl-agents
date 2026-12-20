@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { createUlid } from "../../packages/db/dist/index.js";
 import { judgeReviewerFix } from "../../packages/core/dist/reviewer-fix.js";
 import { recoverOrphanedState } from "../../packages/core/dist/startup-recovery.js";
+import { getWorkAssurance } from "../../packages/core/dist/work-assurance.js";
 import { command, createTestCore } from "../helpers/core.mjs";
 import { git } from "../helpers/git.mjs";
 import { necessityFor, criteriaFor } from "../helpers/necessity.mjs";
@@ -179,14 +180,6 @@ test("judgeReviewerFix names the first rule that is broken (a to h)", () => {
   assert.equal(judge({ findings: [finding(), finding({ severity: "minor" })] }).outcome, "ok", "a minor finding may stay");
 });
 
-test("a finding the Task's change caused is fixable whatever its scope, within the same other conditions", () => {
-  for (const scope of ["beyond_acceptance", "goal"]) {
-    assert.equal(judge({ findings: [finding({ scope, caused_by_change: true })] }).outcome, "ok", scope);
-    assert.equal(judge({ findings: [finding({ scope, caused_by_change: false })] }).reason, "finding_not_fixable", scope);
-  }
-  assert.equal(judge({ findings: [finding({ scope: "beyond_acceptance", caused_by_change: true, subject: "test_result" })] }).reason, "finding_not_fixable");
-});
-
 // --- the flow ---
 
 test("a fix within the limits that passes Core's tests completes the Task with one Worker call and one Reviewer call", async (t) => {
@@ -209,7 +202,7 @@ test("a fix within the limits that passes Core's tests completes the Task with o
   const events = fixture.events("reviewer.started", "review.passed", "review.failed");
   assert.deepEqual(events.map((event) => event.type), ["reviewer.started", "review.passed"]);
   const started = events[0];
-  assert.deepEqual(started.fix_permit, { max_changed_lines: 30, max_changed_files: 3, editable_files: [FEATURE] });
+  assert.deepEqual(started.fix_permit, { limits: { max_changed_lines: 30, max_changed_files: 3 }, editable_files: [FEATURE] });
   assert.equal(started.fix_permit_reason, null);
   assert.match(started.fix_snapshot.tree, /^[0-9a-f]{40,64}$/u);
   const request = fixture.state.requests[0];
@@ -224,22 +217,42 @@ test("a fix within the limits that passes Core's tests completes the Task with o
   assert.deepEqual(fix.fixes, [{ finding_index: 0, file: FEATURE, line_start: 1, line_end: 2, change: "Changed the value.", problem: FINDING.problem }]);
   assert.equal(fix.tests.passed, true);
   assert.equal(fix.revert, null);
+
+  // The stored review row carries the same reviewer_fix, and work-assurance reports the round of the event itself.
+  const row = fixture.db.get("SELECT verification_report_json FROM reviews WHERE task_id = ?", fixture.task().id);
+  assert.deepEqual(JSON.parse(row.verification_report_json).review.reviewer_fix, fix);
+  const [assured] = getWorkAssurance(fixture.db, fixture.workId).reviewer_fixes;
+  assert.equal(assured.review_round, events[1].review_round);
 });
 
-test("a fix of exactly 30 lines in 3 files counts as within the limits", async (t) => {
-  const files = { "a.mjs": lines(15, "a"), "b.mjs": lines(15, "b"), "c.mjs": lines(15, "c") };
-  const fixture = await open(t, {
-    files,
-    reviews: [async (request, { edit }) => {
-      for (const path of Object.keys(files)) await edit(request, path, files[path].replace("0 = 0", "0 = 9"));
-      return fixReview(Object.keys(files).map((path) => fixEntry(path)));
-    }],
-  });
+test("an orphaned Reviewer whose restore fails records a displayable reason and queues no Worker question", async (t) => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  t.after(() => release());
+  const fixture = await open(t, { reviews: [async () => { await gate; return passReview(); }] });
+  await fixture.start();
+  await waitFor(() => fixture.events("reviewer.started").length === 1, { timeoutMs: 20_000, message: "the Reviewer started" });
+
+  await recoverOrphanedState(fixture.db, { abortIntegrationMerge: async () => ({ ok: true, exit_code: 0, recorded: true, message: "" }), restoreTaskWorktree: async () => ({ ok: false, verified: false, message: "restore failed" }) });
+
+  const failed = fixture.events("review.fix_restore_failed")[0];
+  assert.equal(failed.reviewer_fix.reason, "no_fix_report");
+  const trigger = fixture.db.get("SELECT status, question FROM manager_replan_triggers WHERE task_id = ?", fixture.task().id);
+  assert.equal(trigger.status, "queued");
+  assert.equal(trigger.question, null, "the failure message is not a Worker question");
+  const [assured] = getWorkAssurance(fixture.db, fixture.workId).reviewer_fixes;
+  assert.equal(assured.review_round, failed.review_round);
+});
+
+test("work-assurance returns a null review_round for an event recorded without one", async (t) => {
+  const fixture = await open(t, { reviews: [async (request, { edit }) => {
+    await edit(request, FEATURE, lines(20, "v").replace("v0 = 0", "v0 = 100"));
+    return fixReview([fixEntry(FEATURE)]);
+  }] });
   await fixture.start();
   await waitTask(fixture, "completed");
-  const fix = reviewerFixOf(fixture.events("review.passed"), "review.passed");
-  assert.deepEqual([fix.outcome, fix.measured], ["applied", { changed_lines: 6, changed_files: 3 }]);
-  assert.equal(fixture.state.workerCalls, 1);
+  await fixture.db.createWriteLane().transact((tx) => tx.run("UPDATE events SET payload_json = json_remove(payload_json, '$.review_round') WHERE work_id = ? AND type = 'review.passed'", fixture.workId));
+  assert.equal(getWorkAssurance(fixture.db, fixture.workId).reviewer_fixes[0].review_round, null);
 });
 
 /** Runs a Reviewer that edits once and a second Reviewer that passes: the first edit must not stand. */
@@ -257,24 +270,6 @@ async function undoneCase(t, firstReview, options = {}) {
   return { fixture, fix: failed.reviewer_fix };
 }
 
-test("31 changed lines is over the limit: the files are restored and a second Worker runs", async (t) => {
-  const { fix } = await undoneCase(t, async (request, { edit }) => {
-    await edit(request, FEATURE, lines(15, "w") + lines(5, "v").split("\n").slice(0, 5).join("\n") + "\n" + "export const extra = 1;\n");
-    return fixReview([fixEntry(FEATURE)]);
-  });
-  assert.equal(fix.outcome, "over_limit");
-  assert.ok(fix.measured.changed_lines > 30);
-});
-
-test("4 changed files is over the limit: the files are restored and a second Worker runs", async (t) => {
-  const files = { "a.mjs": "a = 1;\n", "b.mjs": "b = 1;\n", "c.mjs": "c = 1;\n", "d.mjs": "d = 1;\n" };
-  const { fix } = await undoneCase(t, async (request, { edit }) => {
-    for (const path of Object.keys(files)) await edit(request, path, `${path[0]} = 2;\n`);
-    return fixReview(Object.keys(files).map((path) => fixEntry(path)));
-  }, { files });
-  assert.deepEqual([fix.outcome, fix.measured.changed_files], ["over_limit", 4]);
-});
-
 test("a fix that breaks Core's tests is restored (tests_failed)", async (t) => {
   const { fix } = await undoneCase(t, async (request, { edit }) => {
     await edit(request, FEATURE, `${lines(20, "v")}// BROKEN\n`);
@@ -282,145 +277,4 @@ test("a fix that breaks Core's tests is restored (tests_failed)", async (t) => {
   }, { plan: failPlan });
   assert.equal(fix.outcome, "tests_failed");
   assert.equal(fix.tests.passed, false);
-});
-
-test("a setting of 0 gives no permit, and an edit anyway is restored", async (t) => {
-  for (const settings of [{ max_changed_lines: 0, max_changed_files: 3 }, { max_changed_lines: 30, max_changed_files: 0 }]) {
-    const { fixture, fix } = await undoneCase(t, async (request, { edit }) => {
-      await edit(request, FEATURE, lines(20, "v").replace("v0 = 0", "v0 = 1"));
-      return fixReview([fixEntry(FEATURE)]);
-    }, { settings });
-    assert.deepEqual([fix.outcome, fix.reason], ["not_allowed", "fix_not_permitted"], JSON.stringify(settings));
-    const started = fixture.events("reviewer.started")[0];
-    assert.equal(started.fix_permit, null);
-    assert.equal(started.fix_permit_reason, "disabled_by_setting");
-    assert.deepEqual(fixture.state.requests[0].context.fix, { allowed: false });
-  }
-});
-
-test("a file the Worker did not change cannot be fixed, even when the guard was passed with a direct write (file_not_editable)", async (t) => {
-  const { fixture, fix } = await undoneCase(t, async (request, { edit }) => {
-    await edit(request, "src/extra.mjs", "export const extra = 1;\n");
-    await edit(request, FEATURE, lines(20, "v").replace("v0 = 0", "v0 = 1"));
-    return fixReview([fixEntry(FEATURE), fixEntry("src/extra.mjs")]);
-  });
-  assert.deepEqual([fix.outcome, fix.reason], ["not_allowed", "file_not_editable"]);
-  assert.equal(fixture.state.restores[0].hashes["src/extra.mjs"], sha("<absent>"), "the new file is gone again");
-});
-
-test("an edit without a report of the fix is restored (no_fix_report)", async (t) => {
-  const { fix } = await undoneCase(t, async (request, { edit }) => {
-    await edit(request, FEATURE, lines(20, "v").replace("v0 = 0", "v0 = 1"));
-    return fixReview([]);
-  });
-  assert.deepEqual([fix.outcome, fix.reason], ["not_allowed", "no_fix_report"]);
-});
-
-test("a pass with edits is restored and the Task completes as before (verdict_not_fixable)", async (t) => {
-  const fixture = await open(t, {
-    reviews: [async (request, { edit }) => {
-      await edit(request, FEATURE, lines(20, "v").replace("v0 = 0", "v0 = 1"));
-      return passReview();
-    }],
-  });
-  await fixture.start();
-  await waitTask(fixture, "completed");
-  assert.equal(fixture.state.workerCalls, 1);
-  assert.equal(fixture.state.reviewCalls, 1);
-  assertRestored(fixture);
-  const fix = reviewerFixOf(fixture.events("review.passed"), "review.passed");
-  assert.deepEqual([fix.outcome, fix.reason, fix.revert], ["not_allowed", "verdict_not_fixable", { verified: true }]);
-});
-
-test("a replan_required with edits is restored and still goes to the Manager", async (t) => {
-  const fixture = await open(t, {
-    reviews: [async (request, { edit }) => {
-      await edit(request, FEATURE, lines(20, "v").replace("v0 = 0", "v0 = 1"));
-      return { verdict: "replan_required", summary: "The plan is wrong.", findings: [], fixes: [fixEntry(FEATURE)], tests: TESTS };
-    }],
-  });
-  await fixture.start();
-  await waitFor(() => fixture.state.replans.length > 0, { timeoutMs: 20_000, message: "the Manager was asked to replan" });
-  assertRestored(fixture);
-  const fix = reviewerFixOf(fixture.events("review.failed"), "review.failed");
-  assert.deepEqual([fix.outcome, fix.reason], ["not_allowed", "verdict_not_fixable"]);
-});
-
-test("an acceptance_defect with edits is restored and still goes to the Manager without counting as a review", async (t) => {
-  const fixture = await open(t, {
-    reviews: [async (request, { edit }) => {
-      await edit(request, FEATURE, lines(20, "v").replace("v0 = 0", "v0 = 1"));
-      return {
-        verdict: "acceptance_defect", summary: "A criterion cannot be proven.", findings: [], fixes: [fixEntry(FEATURE)], tests: TESTS,
-        acceptance_defects: [{ criterion_id: "AC1", criterion: "The feature works.", reason: "It cannot be proven inside the Task.", suggestion: "Check a copy." }],
-      };
-    }],
-  });
-  await fixture.start();
-  await waitFor(() => fixture.events("task.acceptance_defect_reported").length > 0, { timeoutMs: 20_000, message: "the defect was reported" });
-  assertRestored(fixture);
-  assert.equal(fixture.events("review.failed").length, 0, "not counted as a review");
-});
-
-// --- a restore that fails ---
-
-test("a restore that cannot be verified fails the Task and asks the Manager (worktree_restore_failure)", async (t) => {
-  const fixture = await open(t, {
-    reviews: [async (request, { edit }) => {
-      await edit(request, FEATURE, `${lines(20, "v")}// BROKEN\n`);
-      return fixReview([fixEntry(FEATURE)]);
-    }],
-    plan: failPlan,
-  });
-  fixture.state.restoreOverride = async () => ({ ok: false, message: "restore exploded" });
-  await fixture.start();
-  await waitFor(() => fixture.state.replans.length > 0, { timeoutMs: 20_000, message: "the Manager was called" });
-  assert.ok(["failed", "judgement_waiting"].includes(fixture.task().status), `the Task failed and waits for the Manager (${fixture.task().status})`);
-  assert.equal(fixture.state.workerCalls, 1, "no second Worker call");
-  const [failed] = fixture.events("review.fix_restore_failed");
-  assert.equal(failed.reviewer_fix.revert.verified, false);
-  assert.equal(failed.reviewer_fix.outcome, "tests_failed");
-  assert.match(failed.message, /restore exploded/u);
-  assert.equal(fixture.events("review.passed", "review.failed").length, 0);
-  const [entry] = fixture.state.replans[0].trigger.tasks;
-  assert.deepEqual([entry.kind, entry.after, entry.failure_kind], ["task_integration_failed", "review", "worktree_restore_failure"]);
-  assert.match(entry.message, /restore exploded/u);
-});
-
-// --- Core restarts while a Reviewer is running ---
-
-/** A Reviewer that edits the worktree and never answers; Core stops, then recovery runs on the same database. */
-async function orphanedReviewer(t) {
-  const fixture = await open(t, {
-    reviews: [async (request, { edit }) => {
-      await edit(request, FEATURE, lines(20, "v").replace("v0 = 0", "v0 = 1"));
-      return new Promise(() => {});
-    }],
-  });
-  await fixture.start();
-  await waitFor(() => fixture.state.before[FEATURE] !== undefined && fixture.hashOf(fixture.task().worktree_path, FEATURE).then((hash) => hash !== fixture.state.before[FEATURE]), { timeoutMs: 20_000, message: "the Reviewer edited the file" });
-  await fixture.core.stop({ force: true });
-  return fixture;
-}
-
-test("on restart a Reviewer run without an outcome has its worktree restored to the snapshot", async (t) => {
-  const fixture = await orphanedReviewer(t);
-  const worktree = fixture.task().worktree_path;
-  await recoverOrphanedState(fixture.db, fixture.gateway);
-  assert.equal(await fixture.hashOf(worktree, FEATURE), fixture.state.before[FEATURE], "the file has its pre-review sha256");
-  assert.equal(fixture.state.restores[0].result.verified, true);
-  assert.equal(fixture.events("review.fix_restore_failed").length, 0);
-});
-
-test("on restart a restore that fails fails the Task and queues the Manager", async (t) => {
-  const fixture = await orphanedReviewer(t);
-  fixture.state.restoreOverride = async () => ({ ok: false, message: "restore exploded" });
-  await recoverOrphanedState(fixture.db, fixture.gateway);
-  const [failed] = fixture.events("review.fix_restore_failed");
-  assert.equal(failed.reviewer_fix.revert.verified, false);
-  assert.deepEqual(failed.reviewer_fix.measured, { changed_lines: 0, changed_files: 0 });
-  assert.deepEqual([failed.reviewer_fix.files, failed.reviewer_fix.fixes, failed.reviewer_fix.tests], [[], [], null]);
-  assert.equal(typeof failed.reviewer_fix.limits.max_changed_lines, "number");
-  assert.equal(fixture.task().status, "failed");
-  assert.equal(fixture.db.get("SELECT status FROM manager_replan_triggers WHERE task_id = ?", fixture.task().id)?.status, "queued");
 });

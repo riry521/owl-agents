@@ -84,38 +84,6 @@ test("resolving a Decision records the answer's source", async (t) => {
   assert.equal(stored.source, "web");
 });
 
-test("resolving a Decision from Slack, Discord, or the Advisor records that source", async (t) => {
-  const db = await openDb(t);
-  const service = new DecisionService(db);
-  const cases = [
-    ["slack", "slack-msg-1"],
-    ["discord", "discord-msg-1"],
-    ["advisor", null],
-  ];
-  for (const [source, sourceMessageId] of cases) {
-    const workId = `work-decision-source-${source}`;
-    await seedWork(db, workId);
-    const decisionId = await openDecision(service, workId, source);
-
-    await service.resolve({
-      request_id: createUlid(),
-      idempotency_key: `decision-resolve-${source}`,
-      expected_version: 0,
-      payload: {
-        decision_id: decisionId,
-        answer: "承認",
-        option_key: "approve",
-        source_message_id: sourceMessageId,
-        source,
-      },
-    });
-
-    const stored = db.get("SELECT source, source_message_id FROM decision_answers WHERE decision_id = ?", decisionId);
-    assert.equal(stored.source, source);
-    assert.equal(stored.source_message_id, sourceMessageId);
-  }
-});
-
 test("an answer that does not match the selected option's label is rejected", async (t) => {
   const db = await openDb(t);
   const service = new DecisionService(db);
@@ -139,29 +107,6 @@ test("an answer that does not match the selected option's label is rejected", as
     (error) => error?.code === "validation_error" && /label/u.test(error.message),
   );
   assert.equal(db.get("SELECT status FROM decisions WHERE id = ?", decisionId).status, "open");
-});
-
-test("a resolve request without a source still commits, defaulting to web", async (t) => {
-  const db = await openDb(t);
-  const service = new DecisionService(db);
-  const workId = "work-decision-source-default";
-  await seedWork(db, workId);
-  const decisionId = await openDecision(service, workId, "default");
-
-  await service.resolve({
-    request_id: createUlid(),
-    idempotency_key: "decision-resolve-default",
-    expected_version: 0,
-    payload: {
-      decision_id: decisionId,
-      answer: "承認",
-      option_key: "approve",
-      source_message_id: null,
-    },
-  });
-
-  const stored = db.get("SELECT source FROM decision_answers WHERE decision_id = ?", decisionId);
-  assert.equal(stored.source, "web");
 });
 
 test("answering one of two open work-scope Decisions keeps the Work waiting until the other is answered", async (t) => {

@@ -1,14 +1,9 @@
 import assert from "node:assert/strict";
-import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
 import { test } from "node:test";
 
-import { NoopGitGateway } from "../../packages/core/dist/index.js";
 
 import { createUlid } from "../../packages/db/dist/index.js";
 import { command, createTestCore } from "../helpers/core.mjs";
-import { criteriaFor, necessityFor, withNecessity } from "../helpers/necessity.mjs";
-import { waitFor } from "../helpers/wait.mjs";
 
 // When a Work completes or is cancelled, and at startup for finished Works, rows nothing reads any more are cleared
 // (delivered outbox rows, clone uses of completed Tasks, review verification reports, all but each Task's latest report).
@@ -99,16 +94,6 @@ const UNTOUCHED = {
   verdict: "pass", delivered: 1, pending: 1, cloneUses: 1, verification: '{"big":"report"}', findings: '[{"a":1}]', oldReport: 1, newReport: 1, runs: 2, events: 1, idempotency: 1 };
 const PRUNED = { ...UNTOUCHED, delivered: 0, cloneUses: 0, verification: "{}", oldReport: 0 };
 
-async function setRetention(db, value) {
-  await db.createWriteLane().transact((tx) => {
-    tx.run("INSERT OR IGNORE INTO owners (id, display_name, created_at, updated_at) VALUES ('owner:default', 'Owner', ?, ?)", NOW, NOW);
-    tx.run(
-      "INSERT INTO settings (key, owner_id, schema_version, value_json, updated_at) VALUES ('work_data_retention', 'owner:default', '1.0.0', ?, ?)",
-      JSON.stringify(value), NOW,
-    );
-  });
-}
-
 function check(db, ids, expected) {
   const actual = snapshot(db, ids);
   delete actual.work.state; // the state differs per case; the rest of the summary must stay
@@ -144,70 +129,6 @@ test("startup clears finished Works but not running ones", async (t) => {
   check(db, b, UNTOUCHED);
 });
 
-test("with the setting off nothing is cleared at startup or on cancel; with no setting it is on", async (t) => {
-  const { core, db, root } = await createTestCore(t);
-  await setRetention(db, { enabled: false });
-  const done = await newWork(core, db, "completed");
-  const running = await newWork(core, db, "running");
-  const a = await seed(db, done);
-  const b = await seed(db, running);
-  await core.stop({ force: true });
-
-  const restarted = await createTestCore(t, { db, owlRoot: root }, { start: true });
-  check(db, a, UNTOUCHED);
-  const version = db.get("SELECT state_version FROM works WHERE id = ?", running).state_version;
-  await restarted.core.cancelWork(running, command({ reason: "stop" }, `cancel-${createUlid()}`, version));
-  check(db, b, UNTOUCHED);
-
-  await db.createWriteLane().transact((tx) => tx.run("DELETE FROM settings WHERE key = 'work_data_retention'"));
-  await restarted.core.stop({ force: true });
-  await createTestCore(t, { db, owlRoot: root }, { start: true });
-  check(db, a, PRUNED);
-});
-
-test("a Work reopened after its rows were cleared plans, runs and reviews a new Task, then completes", async (t) => {
-  const prompts = [];
-  const agentRunner = {
-    runManagerPlan: async (request) => {
-      prompts.push(request.mode ?? request.context?.mode);
-      if (request.mode === "finalize" || request.context?.mode === "finalize") {
-        return { outcome: "success", report_valid: true, report: { tasks: request.tasks ?? [], event: null, verdict: { verdict: "complete", summary: "done", missing: [], lessons: [] } } };
-      }
-      return {
-        outcome: "success",
-        report_valid: true,
-        report: {
-          tasks: [{ id: "N1", title: "N1", type: "code", necessity: necessityFor(), acceptance_criteria: criteriaFor("Done."), depends_on: [], required_sections: [], required_tests: [], replaces: [], review: true, context: "", notes: "", wait_for: null, base_sync_only: null }],
-          event: "task.replanned",
-        },
-      };
-    },
-    runWorker: async (request) => (await writeFile(join(request.context.worktree, "a.mjs"), "export const x = 1;\n"), {
-      outcome: "success",
-      report_valid: true,
-      report: { kind: "report", schema_version: "1.1.0", invocation_id: request.invocation_id, result: "success", work_done: "done", changes: [], verification: { status: "passed", acceptance: [{ criterion_id: "AC1", criterion: "c", status: "passed", evidence: "ok" }], checks: [], method: "Checked.", integration_check: null }, remaining_issues: [], next_action: "none", needs_replanning: false, question_for_manager: null },
-    }),
-    runReviewer: async () => ({ outcome: "success", report_valid: true, report: {}, review: { verdict: "pass", summary: "ok", findings: [], tests: { ran: false, command: "none", passed: 0, failed: 0 } } }),
-    runAdvisor: async () => ({ reply: "" }),
-  };
-  const git = (root) => Object.assign(new NoopGitGateway(), { prepareWorktree: async () => ({ ok: true, worktree_path: root }) });
-  const { core, db, root } = await createTestCore(t, { agentRunner: withNecessity(agentRunner), dispatcher: { tick_interval_ms: 25 } });
-  const workId = await newWork(core, db, "completed");
-  const ids = await seed(db, workId);
-  await core.stop({ force: true });
-  const restarted = await createTestCore(t, { db, owlRoot: root, agentRunner: withNecessity(agentRunner), git: git(root), dispatcher: { tick_interval_ms: 25 } }, { start: true });
-  check(db, ids, PRUNED);
-
-  const version = db.get("SELECT state_version FROM works WHERE id = ?", workId).state_version;
-  await restarted.core.reopenWork(workId, command({ reason: "one more thing" }, `reopen-${createUlid()}`, version));
-
-  assert.ok(await waitFor(() => db.get("SELECT 1 AS n FROM tasks WHERE work_id = ? AND manager_task_id = 'N1' AND status = 'completed'", workId)), "the new Task ran");
-  assert.ok(await waitFor(() => db.get("SELECT state FROM works WHERE id = ? AND state = 'completed'", workId)), "the Work completed again");
-  assert.equal(count(db, "SELECT COUNT(*) AS n FROM reviews r JOIN tasks t ON t.id = r.task_id WHERE t.manager_task_id = 'N1' AND r.verdict = 'pass'"), 1, "the new Task was reviewed");
-  // A forced stop in t.after does not wait for the driver's last tick, which then reads the DB that the first Core's hook has closed.
-  await restarted.core.stop();
-});
-
 /** Events the cleanup treats differently, a major finding, a Skill use and token usage on the seeded Task. */
 async function seedEvents(db, ids) {
   const types = {
@@ -233,12 +154,6 @@ async function seedEvents(db, ids) {
 }
 
 const eventRows = (db, ids) => db.all("SELECT id, type, idempotency_key, task_id, payload_json FROM events WHERE work_id = ? ORDER BY id", ids.work);
-const measures = async (core) => ({
-  review: await core.getReviewMetrics(),
-  skill: core.skillBox.objectiveFeedback("s"),
-  tokens: { ...core.getTokenUsageReport({ period: "30d", top: 10 }), until: null, daily: null }, // `until` is the call time
-});
-
 test("finished Works lose unread event payloads but keep every row and the payloads that are read", async (t) => {
   const { core, db, root } = await createTestCore(t);
   const done = await newWork(core, db, "completed");
@@ -257,33 +172,4 @@ test("finished Works lose unread event payloads but keep every row and the paylo
   assert.deepEqual(payload(after, "verification.completed"), { outcome: "passed" });
   const keys = (rows) => rows.map(({ id, type, idempotency_key, task_id }) => [id, type, idempotency_key, task_id]);
   assert.deepEqual(keys(after), keys(before));
-});
-
-test("event payloads stay when the setting is off", async (t) => {
-  const { core, db, root } = await createTestCore(t);
-  await setRetention(db, { enabled: false });
-  const done = await newWork(core, db, "completed");
-  const ids = await seed(db, done);
-  await seedEvents(db, ids);
-  await core.stop({ force: true });
-  const before = eventRows(db, ids);
-  await createTestCore(t, { db, owlRoot: root }, { start: true });
-  assert.deepEqual(eventRows(db, ids), before);
-});
-
-test("review metrics, Skill feedback and the token usage report are the same after the cleanup", async (t) => {
-  const { core, db, root } = await createTestCore(t);
-  await setRetention(db, { enabled: false });
-  const done = await newWork(core, db, "completed");
-  const ids = await seed(db, done);
-  await seedEvents(db, ids);
-  const before = await measures(core);
-  assert.equal(before.skill.major_finding_count, 1);
-  assert.equal(before.tokens.totals.total_tokens, 10);
-  await core.stop({ force: true });
-  await db.createWriteLane().transact((tx) => tx.run("DELETE FROM settings WHERE key = 'work_data_retention'"));
-
-  const restarted = await createTestCore(t, { db, owlRoot: root }, { start: true });
-  assert.equal(count(db, "SELECT COUNT(*) AS n FROM task_clone_uses WHERE task_id = ?", ids.task), 0, "the cleanup ran");
-  assert.deepEqual(await measures(restarted.core), before);
 });

@@ -4,6 +4,7 @@ import { mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  TEST_RUN_CHECK_PREFIX,
   AGENT_IDLE_TIMEOUT_ENV,
   AgentTimeoutSettingError,
   agentUserInstructionEnv,
@@ -303,6 +304,7 @@ export function buildChildRunPrompt(
     '{"result":"succeeded|partial|failed","summary":"<= 1200 chars, what you did and the outcome","changed_files":["relative/path"],"checks":[{"command":"<command>","passed":true}],"remaining_issues":["<issue>"]}',
     "```",
     "Do not paste raw tool output, command logs, or full diffs.",
+    "The test-keeping rule covers new test files, tests you added to existing files, and existing tests of the feature you changed. Before deleting a test, put the test command and its result in checks (command, passed); the parent carries it into its verification.checks with the name starting \"" + TEST_RUN_CHECK_PREFIX + "\". List in changed_files only the final state, never a file you created and then deleted.",
   ].join("\n");
 }
 

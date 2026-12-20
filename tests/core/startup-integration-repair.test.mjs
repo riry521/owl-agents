@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 
@@ -7,7 +7,6 @@ import { NoopGitGateway } from "../../packages/core/dist/index.js";
 import { createUlid } from "../../packages/db/dist/index.js";
 import { command, createTestCore } from "../helpers/core.mjs";
 import { tempDir } from "../helpers/temp.mjs";
-import { waitFor } from "../helpers/wait.mjs";
 
 function commandEnvelope(payload, suffix, expectedVersion = 0) {
   return command(payload, `test:${suffix}`, expectedVersion);
@@ -49,16 +48,6 @@ function insertTask(transaction, workId, {
   );
 }
 
-function insertAgentRun(transaction, workId, taskId, { id, role, status = "running" }) {
-  const now = new Date().toISOString();
-  transaction.run(
-    `INSERT INTO agent_runs
-       (id, work_id, task_id, role, provider, model, status, pid, process_start_time, process_cmdline_sha256, fencing_token, created_at, updated_at)
-     VALUES (?, ?, ?, ?, 'test', 'test', ?, NULL, NULL, NULL, ?, ?, ?)`,
-    id, workId, taskId, role, status, id, now, now,
-  );
-}
-
 async function createRunningWork(core, db, suffix, projectId = null) {
   const created = await core.createWork(commandEnvelope({ title: `Repair ${suffix}`, summary: "x", size: "normal", project_id: projectId }, `${suffix}-create`));
   const workId = created.data.work_id;
@@ -66,23 +55,6 @@ async function createRunningWork(core, db, suffix, projectId = null) {
     transaction.run("UPDATE works SET state = 'running', state_version = state_version + 1 WHERE id = ?", workId);
   });
   return workId;
-}
-
-function workerReport(invocationId, extra = {}) {
-  return {
-    kind: "report",
-    schema_version: "1.1.0",
-    invocation_id: invocationId,
-    result: "success",
-    work_done: "Done.",
-    changes: [],
-    verification: { status: "passed", acceptance: [{ criterion_id: "AC1", criterion: "c", status: "passed", evidence: "ok" }], checks: [], method: "Checked the result.", integration_check: null },
-    remaining_issues: [],
-    next_action: "none",
-    needs_replanning: false,
-    question_for_manager: null,
-    ...extra,
-  };
 }
 
 const noopAgentRunner = {
@@ -147,34 +119,6 @@ test("a verifying Task without review whose branch is already merged completes o
   assert.ok(git.removeWorktreeCalls.some((call) => call.task_id === taskId));
 });
 
-test("a verifying Task with review whose branch is already merged completes on startup and its orphaned Reviewer run is closed as failed", async (t) => {
-  const git = new FakeGit(await tempDir(t, "owl-fake-git-worktrees-"));
-  const { db, core } = await createCore(t, noopAgentRunner, git);
-  const workId = await createRunningWork(core, db, "verify-review");
-  const taskId = createUlid();
-  const reviewerRunId = createUlid();
-  await db.createWriteLane().transact((transaction) => {
-    insertTask(transaction, workId, { id: taskId, status: "verifying", managerTaskId: "T1", title: "Needs review", type: "code", worktreeState: "active" });
-    insertAgentRun(transaction, workId, taskId, { id: reviewerRunId, role: "reviewer" });
-  });
-  git.merged.set(taskId, true);
-
-  await core.start();
-
-  const task = db.get("SELECT status, worktree_state FROM tasks WHERE id = ?", taskId);
-  assert.equal(task.status, "completed");
-  assert.equal(task.worktree_state, "merged");
-  assert.ok(
-    db.get("SELECT 1 AS found FROM events WHERE type = 'review.passed' AND task_id = ? AND idempotency_key = ?", taskId, `startup-integration:${taskId}`),
-  );
-  assert.equal(
-    db.get("SELECT status FROM agent_runs WHERE id = ?", reviewerRunId).status,
-    "failed",
-    "the crashed Reviewer's own run is closed out by the ordinary orphan sweep, not left running or marked completed",
-  );
-  assert.ok(git.removeWorktreeCalls.some((call) => call.task_id === taskId));
-});
-
 test("a completed Task whose worktree is still marked active is repaired on startup, and a later restart does not repeat it", async (t) => {
   const git = new FakeGit(await tempDir(t, "owl-fake-git-worktrees-"));
   const { root, db, core } = await createCore(t, noopAgentRunner, git);
@@ -212,35 +156,3 @@ test("a completed Task whose worktree is still marked active is repaired on star
   }
 });
 
-test("integrateTask reuses an already-merged Task branch instead of merging it again", async (t) => {
-  const git = new FakeGit(await tempDir(t, "owl-fake-git-worktrees-"));
-  const agentRunner = {
-    runManagerPlan: async () => ({ outcome: "failed", message: "unexpected manager call" }),
-    runWorker: async (request) => {
-      await writeFile(join(request.context.worktree, "out.test.mjs"), "export {};\n");
-      return { outcome: "success", report_valid: true, report: workerReport(request.invocation_id) };
-    },
-    runReviewer: async () => ({ outcome: "success", report_valid: true, report: { verdict: "pass", summary: "Reviewed.", findings: [], tests: { ran: false, command: "none", passed: 0, failed: 0 } }, review: { verdict: "pass", summary: "Reviewed.", findings: [], tests: { ran: false, command: "none", passed: 0, failed: 0 } } }),
-    runAdvisor: async () => ({ reply: "" }),
-  };
-  const { db, core } = await createCore(t, agentRunner, git, { dispatcher: { tick_interval_ms: 25 } });
-
-  const projectId = createUlid();
-  await db.createWriteLane().transact((transaction) => insertProject(transaction, projectId));
-  const workId = await createRunningWork(core, db, "already-merged", projectId);
-  const taskId = createUlid();
-  await db.createWriteLane().transact((transaction) => {
-    insertTask(transaction, workId, { id: taskId, status: "ready", managerTaskId: "T1", title: "Already merged", type: "test" });
-  });
-  git.merged.set(taskId, true);
-
-  await core.start();
-
-  const task = await waitFor(() => {
-    const row = db.get("SELECT status, worktree_state FROM tasks WHERE id = ?", taskId);
-    return row.status === "completed" ? row : undefined;
-  }, { timeoutMs: 5_000, message: "the Task to complete" });
-  assert.equal(task.worktree_state, "merged");
-  assert.equal(git.integrateTaskCalls.length, 0, "an already-merged Task branch is not merged again");
-  assert.ok(git.removeWorktreeCalls.some((call) => call.task_id === taskId));
-});

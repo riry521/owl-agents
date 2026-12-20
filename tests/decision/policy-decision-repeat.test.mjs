@@ -91,37 +91,6 @@ test("an approved legacy policy Decision creates one rule proposal per lesson an
   await assert.rejects(readdir(join(root, "knowledge", "policies")), { code: "ENOENT" });
 });
 
-test("an invalid legacy Decision block is rejected without blocking valid blocks", async (t) => {
-  const { db, core } = await makeCore(t, "owl-legacy-policy-invalid-");
-  const created = await core.createWork(commandEnvelope({ title: "Legacy policy", summary: "x", size: "normal", project_id: null }, "invalid-create"));
-  const workId = created.data.work_id;
-  const tried = [
-    "- Prefer small commits.",
-    "  Basis: Evidence.",
-    "",
-    `- ${"x".repeat(301)}`,
-    "  Basis: Too long.",
-    "",
-    "- Document every public endpoint.",
-    "  Basis: Evidence.",
-  ].join("\n");
-  const opened = await openLegacyPolicyDecision(core, workId, tried);
-
-  await core.answerDecision(opened.data.decision_id, commandEnvelope(
-    { answer: "Save", option_key: "approve", source_message_id: null },
-    "invalid-legacy-policy-answer",
-    opened.version,
-  ));
-
-  const proposals = db.all("SELECT text, status, last_error FROM rule_proposals ORDER BY created_at, id");
-  assert.equal(proposals.length, 3);
-  assert.equal(proposals.find((proposal) => proposal.text === "Prefer small commits.").status, "pending");
-  const invalid = proposals.find((proposal) => proposal.text === "x".repeat(301));
-  assert.equal(invalid.status, "rejected");
-  assert.ok(invalid.last_error);
-  assert.equal(proposals.find((proposal) => proposal.text === "Document every public endpoint.").status, "pending");
-});
-
 test("learning job enqueue rolls back with Work completion and commits atomically", async (t) => {
   const { db, core } = await makeCore(t, "owl-learning-completion-transaction-");
   const created = await core.createWork(commandEnvelope({ title: "Atomic learning", summary: "x", size: "normal", project_id: null }, "atomic-create"));

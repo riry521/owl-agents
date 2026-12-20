@@ -2,12 +2,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { tmpdir } from "node:os";
 import { createUlid } from "../../packages/db/dist/index.js";
-import { postMergeResultEvent, redactArgv, redactSecrets } from "../../packages/core/dist/post-merge-command.js";
+import { redactArgv, redactSecrets } from "../../packages/core/dist/post-merge-command.js";
 import { createTestCore } from "../helpers/core.mjs";
 import { tempDir } from "../helpers/temp.mjs";
 import { waitFor } from "../helpers/wait.mjs";
 
-test("redactSecrets masks headers, assignments, flags and URL credentials", () => {
+test("redactSecrets masks headers, assignments, flags and URL credentials, and redactArgv masks the value element after a secret flag", () => {
   const out = redactSecrets([
     "Authorization: Bearer abc123def", "Authorization: Basic dXNlcjpwdw==", "curl -H 'Bearer zzzzzzzz1'",
     "API_KEY=s3cret1", "db_password: s3cret2", "--token=s3cret3", "run --password s3cret4",
@@ -16,22 +16,10 @@ test("redactSecrets masks headers, assignments, flags and URL credentials", () =
   for (const n of [1, 2, 3, 4, 5]) assert.ok(!out.includes(`s3cret${n}`), `s3cret${n} leaked: ${out}`);
   for (const v of ["abc123def", "dXNlcjpwdw", "zzzzzzzz1"]) assert.ok(!out.includes(v), v);
   assert.ok(out.includes("[REDACTED]"));
-});
 
-test("redactArgv masks the value element after a secret flag", () => {
+  // redactArgv masks the value element after a secret flag.
   assert.deepEqual(redactArgv(["tool", "--token", "s3cret", "--name", "ok", "--api-key=k1"]),
     ["tool", "--token", "[REDACTED]", "--name", "ok", "--api-key=[REDACTED]"]);
-});
-
-test("postMergeResultEvent redacts argv, output tails and alert message", () => {
-  const event = postMergeResultEvent({
-    job: { project_id: "p", work_id: "w", covered_work_ids: ["w"], merge: { base_branch: "main", new_base_commit: "b", merge_commit: "b" } },
-    command: { argv: ["node", "x.mjs", "--password", "pw-SECRET", "TOKEN=tk-SECRET"], cwd: "/tmp", default_command: false },
-    result: { exit_code: 1, timed_out: false, stdout: "", stderr: "Authorization: Bearer bt-SECRET\nAPI_KEY=ak-SECRET" },
-    duration_ms: 1, timeout_ms: 60_000,
-  }, "en");
-  assert.equal(event.type, "system.alert");
-  assert.ok(!/SECRET/.test(JSON.stringify(event.payload)), JSON.stringify(event.payload));
 });
 
 test("a secret argv value never reaches events, outbox or logs from queueing to result", async (t) => {

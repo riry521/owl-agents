@@ -721,6 +721,7 @@ function managerAsCoreResult(
       updated_summary: result.updated_summary ?? null,
       work_full_test_run: result.work_full_test_run === true,
       task_actions: result.task_actions ?? [],
+      owner_needed: result.owner_needed ?? [],
     },
     tasks: result.tasks,
     skill_feedback: skillFeedback,

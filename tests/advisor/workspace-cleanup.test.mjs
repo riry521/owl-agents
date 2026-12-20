@@ -221,7 +221,8 @@ async function forgetConversation(writeLane, id) {
   });
 }
 
-test("sweepAdvisorWorkspaces leaves a clean, merged workspace of a conversation this database does not know", async (t) => {
+test("sweepAdvisorWorkspaces leaves workspaces, stray directories and merged branches of an unknown conversation", async (t) => {
+{ // sweepAdvisorWorkspaces leaves a clean, merged workspace of a conversation this database does not know
   const fx = await fixture(t);
   const { projectPath, writeLane, gateway } = fx;
   await insertConversation(writeLane, "conv-foreign", { workId: "work:1" });
@@ -233,9 +234,9 @@ test("sweepAdvisorWorkspaces leaves a clean, merged workspace of a conversation 
   assert.deepEqual(result, { removed_workspaces: [], removed_branches: [] });
   await access(prepared.worktree_path);
   assert.match(git(projectPath, "branch", "--list", "owl/advisor/conv-foreign"), /owl\/advisor\/conv-foreign/);
-});
+}
 
-test("sweepAdvisorWorkspaces leaves an empty stray directory of an unknown conversation", async (t) => {
+{ // sweepAdvisorWorkspaces leaves an empty stray directory of an unknown conversation
   const { owlRoot, gateway } = await fixture(t);
   const strayPath = join(owlRoot, ".owl-workspaces", "advisor", "stray-foreign");
   await mkdir(strayPath, { recursive: true });
@@ -243,9 +244,9 @@ test("sweepAdvisorWorkspaces leaves an empty stray directory of an unknown conve
   const result = await gateway.sweepAdvisorWorkspaces();
   assert.deepEqual(result.removed_workspaces, []);
   await access(strayPath);
-});
+}
 
-test("sweepAdvisorWorkspaces keeps a merged owl/advisor branch of an unknown conversation", async (t) => {
+{ // sweepAdvisorWorkspaces keeps a merged owl/advisor branch of an unknown conversation
   const fx = await fixture(t);
   const { projectPath, writeLane, gateway } = fx;
   await insertConversation(writeLane, "conv-foreign-branch", { workId: "work:1" });
@@ -257,6 +258,7 @@ test("sweepAdvisorWorkspaces keeps a merged owl/advisor branch of an unknown con
   const result = await gateway.sweepAdvisorWorkspaces();
   assert.deepEqual(result.removed_branches, []);
   assert.match(git(projectPath, "branch", "--list", "owl/advisor/conv-foreign-branch"), /owl\/advisor\/conv-foreign-branch/);
+}
 });
 
 test("prepareAdvisorWorkspace recreates the worktree when an empty unregistered directory sits at its path", async (t) => {
@@ -523,7 +525,8 @@ test("sweepAdvisorWorkspaces keeps an orphan shared branch with content not in b
   assert.deepEqual((await gateway.sweepAdvisorWorkspaces()).removed_branches, [prepared.branch]);
 });
 
-test("sweepAdvisorWorkspaces keeps a legacy worktree whose content conflicts with base", async (t) => {
+test("sweepAdvisorWorkspaces keeps a legacy worktree or branch that does not fit base", async (t) => {
+{ // sweepAdvisorWorkspaces keeps a legacy worktree whose content conflicts with base
   const fx = await fixture(t);
   const { projectPath, writeLane, gateway } = fx;
   await insertConversation(writeLane, "conv-conflict", { workId: "work:1" });
@@ -538,9 +541,9 @@ test("sweepAdvisorWorkspaces keeps a legacy worktree whose content conflicts wit
   assert.deepEqual(result.removed_workspaces, []);
   await access(legacy.worktree_path);
   assert.deepEqual(advisorBranches(projectPath), ["owl/advisor/conv-conflict"]);
-});
+}
 
-test("sweepAdvisorWorkspaces keeps a legacy branch that is not an ancestor of base", async (t) => {
+{ // sweepAdvisorWorkspaces keeps a legacy branch that is not an ancestor of base
   const fx = await fixture(t);
   const { projectPath, writeLane, gateway } = fx;
   await insertConversation(writeLane, "conv-legacy-ahead", { workId: "work:1" });
@@ -554,6 +557,7 @@ test("sweepAdvisorWorkspaces keeps a legacy branch that is not an ancestor of ba
 
   assert.deepEqual(result.removed_branches, []);
   assert.deepEqual(advisorBranches(projectPath), ["owl/advisor/conv-legacy-ahead"]);
+}
 });
 
 test("prepareAdvisorWorkspace with project_id uses that Project's repository", async (t) => {
@@ -733,7 +737,8 @@ test("finishAdvisorWorkspace refuses and changes nothing when the base checkout 
   assert.equal(git(f.projectPath, "status", "--porcelain"), "M README.md");
 });
 
-test("finishAdvisorWorkspace refuses when the base checkout already stages the integrated content", async (t) => {
+test("finishAdvisorWorkspace refuses when the base checkout stages the integrated content", async (t) => {
+{ // finishAdvisorWorkspace refuses when the base checkout already stages the integrated content
   const f = await fixture(t);
   await insertConversation(f.writeLane, "conv-finish-staged", { workId: "work:1" });
   const prepared = await f.gateway.prepareAdvisorWorkspace({ conversation_id: "conv-finish-staged" });
@@ -750,9 +755,9 @@ test("finishAdvisorWorkspace refuses when the base checkout already stages the i
   assert.equal(git(f.projectPath, "rev-parse", "main"), before);
   assert.equal(await exists(prepared.worktree_path), true);
   assert.equal(git(f.projectPath, "status", "--porcelain"), "M  README.md");
-});
+}
 
-test("finishAdvisorWorkspace refuses when the base checkout stages the integrated content but its file is back at HEAD", async (t) => {
+{ // finishAdvisorWorkspace refuses when the base checkout stages the integrated content but its file is back at HEAD
   const f = await fixture(t);
   await insertConversation(f.writeLane, "conv-finish-staged-reverted", { workId: "work:1" });
   const prepared = await f.gateway.prepareAdvisorWorkspace({ conversation_id: "conv-finish-staged-reverted" });
@@ -772,4 +777,5 @@ test("finishAdvisorWorkspace refuses when the base checkout stages the integrate
   assert.equal(await exists(prepared.worktree_path), true);
   assert.equal(await readFile(join(f.projectPath, "README.md"), "utf8"), original);
   assert.equal(git(f.projectPath, "status", "--porcelain"), "MM README.md");
+}
 });

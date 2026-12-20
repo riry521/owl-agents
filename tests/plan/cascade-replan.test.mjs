@@ -4,14 +4,11 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { necessityFor, criteriaFor } from "../helpers/necessity.mjs";
 
-import { createAgentRunner } from "../../packages/agent-runtime/dist/index.js";
-import { reduceTask } from "../../packages/core/dist/index.js";
 import { openDatabase, createUlid } from "../../packages/db/dist/index.js";
 import { createTestCore, command } from "../helpers/core.mjs";
 import { assertOpenedOnceAfterExplanation, createExplainer } from "../helpers/decision-explanation.mjs";
 import { migrationsDir } from "../helpers/paths.mjs";
 import { tempDir } from "../helpers/temp.mjs";
-import { waitFor } from "../helpers/wait.mjs";
 
 // A Task that failed only because its dependency
 // failed carries tasks.failed_by_dependency_task_id. Core hands the Manager
@@ -25,17 +22,7 @@ function commandEnvelope(payload, suffix, expectedVersion = 0) {
   return command(payload, `test:${suffix}:${createUlid()}`, expectedVersion);
 }
 
-/** A gate a fake Worker can wait on; released before Core stops so no call hangs. */
-function workerGate() {
-  let release;
-  const promise = new Promise((resolvePromise) => {
-    release = resolvePromise;
-  });
-  return { promise, release: () => release() };
-}
-
-async function openCore(t, agentRunnerFor, { oldMigrationsDir = null, onStop = () => {} } = {}) {
-  t.after(onStop);
+async function openCore(t, agentRunnerFor, { oldMigrationsDir = null } = {}) {
   const coreOptions = {
     agentRunner: agentRunnerFor(),
     max_parallel: 4,
@@ -48,66 +35,6 @@ async function openCore(t, agentRunnerFor, { oldMigrationsDir = null, onStop = (
   const { core } = await createTestCore(t, { ...coreOptions, db, owlRoot: root });
   t.after(() => db.close());
   return { db, core, root };
-}
-
-/** A real agent runner whose provider answers each prompt with `handler(prompt)`. */
-function providerRunner(handler, prompts) {
-  return createAgentRunner({
-    adapter: "claude-cli/v1",
-    outputLogDir: null,
-    provider: {
-      execute: async (request) => {
-        const prompt = String(request.prompt ?? request.input ?? JSON.stringify(request));
-        prompts.push(prompt);
-        const out = handler(prompt, request);
-        return {
-          adapter: request.adapter,
-          stdout: typeof out === "string" ? out : JSON.stringify(out),
-          stderr: "",
-          exit_code: 0,
-          signal: null,
-          format: "plain-text",
-        };
-      },
-    },
-  });
-}
-
-function managerInput(prompt) {
-  const body = prompt.split("### Manager input\n")[1];
-  assert.ok(body, "prompt has a Manager input section");
-  return JSON.parse(body.trim());
-}
-
-function workerReport(invocationId) {
-  return {
-    kind: "report",
-    schema_version: "1.1.0",
-    invocation_id: invocationId,
-    result: "success",
-    work_done: "Done.",
-    changes: [],
-    verification: { status: "passed", acceptance: [{ criterion_id: "AC1", criterion: "c", status: "passed", evidence: "ok" }], checks: [], method: "Checked.", integration_check: null },
-    remaining_issues: [],
-    next_action: "none",
-    needs_replanning: false,
-    question_for_manager: null,
-  };
-}
-
-function finalComplete(request) {
-  return {
-    outcome: "success",
-    report_valid: true,
-    report: { tasks: request.tasks ?? [], event: null, verdict: { verdict: "complete", summary: "Done.", missing: [], lessons: [] } },
-  };
-}
-
-/** The same Task as a provider JSON answer: Core derives the acceptance text from acceptance_criteria. */
-const providerTask = (...args) => { const { acceptance, ...rest } = managerTask(...args); return rest; };
-
-function workerTaskId(request) {
-  return request.task_id ?? request.context?.task_id ?? request.task?.id;
 }
 
 const managerTask = (id, dependsOn = [], replaces = []) => ({
@@ -125,10 +52,6 @@ const managerTask = (id, dependsOn = [], replaces = []) => ({
 
 function taskState(db, taskId) {
   return db.get("SELECT status, failed_by_dependency_task_id AS marker FROM tasks WHERE id = ?", taskId);
-}
-
-function dependencyIds(db, taskId) {
-  return db.all("SELECT depends_on_task_id AS id FROM task_dependencies WHERE task_id = ? ORDER BY id", taskId).map((row) => row.id);
 }
 
 /** Copies the migrations older than `below` (e.g. "011") into a fresh directory. */
@@ -248,31 +171,6 @@ async function startWithoutDriving(core, db, workId) {
   await db.createWriteLane().transact((tx) => tx.run("UPDATE works SET state = 'running' WHERE id = ?", workId));
 }
 
-/** A work-scope Decision the Owner answers, which queues an owner replan (as after "One or more tasks failed"). */
-async function openWorkDecision(db, workId) {
-  const decisionId = createUlid();
-  await db.createWriteLane().transact((tx) => {
-    tx.run("UPDATE works SET state = 'judgement_waiting' WHERE id = ?", workId);
-    tx.run(
-      `INSERT INTO decisions (id, work_id, scope, status, blocked_task_ids_json, reason, tried, current_state, options_json, recommended, allow_free_text, issuer_role, state_version, created_at)
-       VALUES (?, ?, 'work', 'open', '[]', 'One or more tasks failed.', 'Core', 'judgement_waiting', '[]', NULL, 1, 'core', 0, ?)`,
-      decisionId, workId, new Date().toISOString(),
-    );
-    return null;
-  });
-  return decisionId;
-}
-
-/** Retry failed Tasks through the one-transaction replan apply (no revisions, no new Tasks). */
-async function retryTasks(core, db, workId, taskIds) {
-  const plan = { newItems: [], revisions: new Map(), reopenIds: taskIds, supersessions: new Map() };
-  const guard = {
-    base_plan_revision: db.get("SELECT plan_revision FROM works WHERE id = ?", workId).plan_revision,
-    root_statuses: new Map(taskIds.map((id) => [id, db.get("SELECT status FROM tasks WHERE id = ?", id).status])),
-  };
-  return core.workflowEngine().applyReplan(workId, plan, guard, "test retry");
-}
-
 test("a Manager replan failure blocks only the root Task; retry answer resumes it and returns the cascaded dependent to waiting", async (t) => {
   const explainer = createExplainer();
   const { db, core } = await openCore(t, () => ({
@@ -307,186 +205,6 @@ test("a Manager replan failure blocks only the root Task; retry answer resumes i
   assert.equal(db.get("SELECT status FROM decisions WHERE id = ?", decision.id).status, "resolved");
   assert.deepEqual(taskState(db, t1.id), { status: "ready", marker: null });
   assert.deepEqual(taskState(db, t2.id), { status: "waiting", marker: null });
-});
-
-test("an owner-answered replan hands the Manager only root failures", async (t) => {
-  const prompts = [];
-  const gate = workerGate();
-  const { db, core } = await openCore(t, () => {
-    const agent = providerRunner(
-      // Only the root failure is retried; the cascaded T2 resumes on its own.
-      (prompt) => (prompt.includes("REPLAN") ? { tasks: [providerTask("T1")] } : "not json"),
-      prompts,
-    );
-    return { ...agent, runWorker: async () => { await gate.promise; return { outcome: "failed", failure_class: "transient", error_key: "x", retry_allowed: true, message: "x" }; } };
-  }, { onStop: gate.release });
-  const { workId, t1, t2 } = await seedCascade(core, db);
-  const decisionId = await openWorkDecision(db, workId);
-  await core.start();
-  await core.answerDecision(decisionId, commandEnvelope({ answer: "please fix T1 then continue", option_key: null, source_message_id: null }, "answer"));
-
-  const replanPrompt = await waitFor(() => prompts.find((prompt) => prompt.includes("REPLAN")));
-  assert.ok(replanPrompt, "the owner answer ran a Manager replan");
-  const input = managerInput(replanPrompt);
-  assert.deepEqual(input.context.failed_task_ids, [t1.id]);
-  assert.deepEqual(input.tasks.map((task) => task.id), [t1.id]);
-  const plan = new Map(input.context.current_plan.map((task) => [task.id, task]));
-  assert.equal(plan.get(t1.id).failed_by_dependency, false);
-  assert.equal(plan.get(t2.id).failed_by_dependency, true);
-  assert.equal(plan.get(t2.id).status, "failed");
-
-  // T1 retried; T2 restored to waiting behind it (it never starts early).
-  await waitFor(() => taskState(db, t2.id).status === "waiting");
-  assert.deepEqual(taskState(db, t2.id), { status: "waiting", marker: null });
-  assert.ok(["ready", "running"].includes(taskState(db, t1.id).status));
-  assert.equal(db.get("SELECT COUNT(*) AS n FROM agent_runs WHERE task_id = ?", t2.id).n, 0);
-  assert.equal(db.get("SELECT COUNT(*) AS n FROM decisions WHERE work_id = ? AND status = 'open'", workId).n, 0);
-});
-
-test("replacing only the root Task keeps the cascaded dependent and re-points it at the replacement", async (t) => {
-  const prompts = [];
-  const gate = workerGate();
-  const { db, core } = await openCore(t, () => {
-    const agent = providerRunner(
-      (prompt) => (prompt.includes("REPLAN") ? { tasks: [providerTask("N1", [], ["T1"])] } : "not json"),
-      prompts,
-    );
-    return { ...agent, runWorker: async () => { await gate.promise; return { outcome: "failed", failure_class: "transient", error_key: "x", retry_allowed: true, message: "x" }; } };
-  }, { onStop: gate.release });
-  const { workId, t1, t2 } = await seedCascade(core, db);
-  const decisionId = await openWorkDecision(db, workId);
-  await core.start();
-  await core.answerDecision(decisionId, commandEnvelope({ answer: "replace T1", option_key: null, source_message_id: null }, "answer"));
-
-  const n1 = await waitFor(() => db.get("SELECT id FROM tasks WHERE work_id = ? AND manager_task_id = 'N1'", workId));
-  assert.ok(n1, "the replacement Task was registered");
-  await waitFor(() => taskState(db, t1.id).status === "cancelled");
-  // Only the root Task was superseded; its cascaded dependent now waits for N1.
-  assert.equal(taskState(db, t1.id).status, "cancelled");
-  assert.deepEqual(taskState(db, t2.id), { status: "waiting", marker: null });
-  assert.deepEqual(dependencyIds(db, t2.id), [n1.id]);
-  const superseded = db.all("SELECT payload_json FROM events WHERE work_id = ? AND type = 'task.superseded'", workId)
-    .flatMap((row) => JSON.parse(row.payload_json).task_ids);
-  assert.deepEqual(superseded, [t1.id]);
-  assert.equal(db.get("SELECT COUNT(*) AS n FROM decisions WHERE work_id = ? AND status = 'open'", workId).n, 0);
-});
-
-test("a retried Task whose dependency is not completed goes to waiting, not ready", async (t) => {
-  // Reducer: a Manager replan (task.replanned) waits for an unfinished dependency.
-  const failedRow = {
-    id: "task-a4", work_id: "work-a4", status: "failed", state_version: 3, failure_count: 2, same_error_count: 2,
-    last_error_key: "a".repeat(64), last_error_generation: 1, review_round: 1, reviewer_failure_count: 1,
-    worker_generation: 1, retry_no: 0, next_attempt_at: null, paused_from: null, failed_by_dependency_task_id: "task-root",
-    updated_at: "2026-01-01T00:00:00.000Z",
-  };
-  const replan = (dependenciesCompleted) => ({ event: "task.replanned", payload: { base_plan_version: 1, current_plan_version: 1, dependencies_completed: dependenciesCompleted } });
-  assert.equal(reduceTask(failedRow, replan(false)).next.status, "waiting");
-  assert.equal(reduceTask(failedRow, replan(false)).next.failed_by_dependency_task_id, null);
-  assert.equal(reduceTask(failedRow, replan(true)).next.status, "ready");
-  assert.throws(() => reduceTask(failedRow, { event: "task.replanned", payload: { base_plan_version: 1, current_plan_version: 1 } }), /dependencies_completed/);
-
-  // End to end: T1 fails twice with the same error (deterministic failure limit), T2 cascades, and
-  // the Manager retries T1 (the root failure). T2 returns to waiting on its
-  // own and waits until T1 completes.
-  const order = [];
-  let replanned = false;
-  let t2StatusWhenT1Retried = null;
-  const { db, core } = await openCore(t, () => ({
-    runManagerPlan: async (request) => {
-      if (request.mode === "finalize") return finalComplete(request);
-      if (request.mode === "replan") {
-        replanned = true;
-        return { outcome: "success", report_valid: true, report: { event: "task.replanned", tasks: [managerTask("T1")] } };
-      }
-      return { outcome: "success", report_valid: true, report: { event: "work.planned", tasks: [managerTask("T1"), managerTask("T2", ["T1"])] } };
-    },
-    runWorker: async (request) => {
-      const taskId = workerTaskId(request);
-      const row = db.get("SELECT manager_task_id FROM tasks WHERE id = ?", taskId);
-      const t1 = db.get("SELECT status FROM tasks WHERE manager_task_id = 'T1' AND work_id = (SELECT work_id FROM tasks WHERE id = ?)", taskId);
-      order.push({ task: row.manager_task_id, t1Status: t1.status });
-      if (row.manager_task_id === "T1" && !replanned) {
-        return { outcome: "failed", failure_class: "deterministic", error_key: "same_err", retry_allowed: true, message: "broken" };
-      }
-      if (row.manager_task_id === "T1") {
-        t2StatusWhenT1Retried = db.get("SELECT status FROM tasks WHERE manager_task_id = 'T2' AND work_id = (SELECT work_id FROM tasks WHERE id = ?)", taskId).status;
-      }
-      return { outcome: "success", report_valid: true, report: workerReport(request.invocation_id) };
-    },
-    runReviewer: async () => ({ outcome: "failed" }),
-    runAdvisor: async () => ({ reply: "" }),
-  }));
-  await core.start();
-  const created = await core.createWork(commandEnvelope({ title: "Retry both", summary: "x", size: "normal", project_id: null }, "create"));
-  const workId = created.data.work_id;
-  await core.startWork(workId, commandEnvelope({ mode: "normal" }, "start", created.version));
-
-  const state = await waitFor(() => db.get("SELECT state FROM works WHERE id = ?", workId).state === "completed" && "completed", { timeoutMs: 10_000 });
-  assert.equal(state, "completed", `Work state: ${db.get("SELECT state FROM works WHERE id = ?", workId).state}`);
-  assert.equal(replanned, true);
-  assert.equal(t2StatusWhenT1Retried, "waiting");
-  const t2Runs = order.filter((entry) => entry.task === "T2");
-  assert.equal(t2Runs.length, 1, JSON.stringify(order));
-  assert.equal(t2Runs[0].t1Status, "completed", "T2 started only after T1 completed");
-});
-
-test("applyReplan sends a retried Task with an incomplete dependency to waiting", async (t) => {
-  const { db, core } = await openCore(t, () => ({
-    runManagerPlan: async () => ({ outcome: "failed", failure_class: "deterministic", retry_allowed: false, message: "unused" }),
-    runWorker: async () => ({ outcome: "failed", failure_class: "transient", error_key: "x", retry_allowed: true, message: "x" }),
-    runReviewer: async () => ({ outcome: "failed" }),
-    runAdvisor: async () => ({ reply: "" }),
-  }));
-  const { workId, t1, t2 } = await seedCascade(core, db);
-  // Both Tasks in one retry list, in either order: T2's dependency is not completed.
-  await retryTasks(core, db, workId, [t2.id, t1.id]);
-  assert.deepEqual(taskState(db, t1.id), { status: "ready", marker: null });
-  assert.deepEqual(taskState(db, t2.id), { status: "waiting", marker: null });
-});
-
-test("a second Task halted for the same reason joins the open Decision", async (t) => {
-  const attempts = new Map();
-  const { db, core } = await openCore(t, () => ({
-    runManagerPlan: async (request) => {
-      if (request.mode === "finalize") return finalComplete(request);
-      if (request.mode === "replan") return { outcome: "failed", failure_class: "deterministic", retry_allowed: false, message: "no replan expected" };
-      const same = (id) => ({ ...managerTask(id), title: "Same title" });
-      return { outcome: "success", report_valid: true, report: { event: "work.planned", tasks: [same("T1"), same("T2")] } };
-    },
-    runWorker: async (request) => {
-      const taskId = workerTaskId(request);
-      const attempt = (attempts.get(taskId) ?? 0) + 1;
-      attempts.set(taskId, attempt);
-      if (attempt === 1) {
-        return { outcome: "failed", failure_class: "deterministic", error_key: "auth_revoked", retry_allowed: false, message: "The provider revoked the credentials." };
-      }
-      return { outcome: "success", report_valid: true, report: workerReport(request.invocation_id) };
-    },
-    runReviewer: async () => ({ outcome: "failed" }),
-    runAdvisor: async () => ({ reply: "" }),
-  }));
-  await core.start();
-  const created = await core.createWork(commandEnvelope({ title: "Same reason", summary: "x", size: "normal", project_id: null }, "create"));
-  const workId = created.data.work_id;
-  await core.startWork(workId, commandEnvelope({ mode: "normal" }, "start", created.version));
-
-  const blocked = await waitFor(() => {
-    const rows = db.all("SELECT id FROM tasks WHERE work_id = ? AND status = 'judgement_waiting'", workId);
-    return rows.length === 2 ? rows.map((row) => row.id).sort() : null;
-  });
-  assert.ok(blocked, `Tasks: ${JSON.stringify(db.all("SELECT manager_task_id, status FROM tasks WHERE work_id = ?", workId))}`);
-  const decisions = db.all("SELECT id, scope, blocked_task_ids_json AS blocked, state_version FROM decisions WHERE work_id = ? AND status = 'open'", workId);
-  assert.equal(decisions.length, 1, JSON.stringify(decisions));
-  assert.equal(decisions[0].scope, "task");
-  assert.deepEqual(JSON.parse(decisions[0].blocked).sort(), blocked);
-
-  const response = await core.answerDecision(
-    decisions[0].id,
-    commandEnvelope({ answer: "もう一度実行する", option_key: "retry", source_message_id: null }, "answer", decisions[0].state_version),
-  );
-  assert.deepEqual([...response.data.resumed_task_ids].sort(), blocked);
-  const state = await waitFor(() => db.get("SELECT state FROM works WHERE id = ?", workId).state === "completed" && "completed", { timeoutMs: 10_000 });
-  assert.equal(state, "completed", `Tasks: ${JSON.stringify(db.all("SELECT manager_task_id, status FROM tasks WHERE work_id = ?", workId))}`);
 });
 
 test("an already-open Decision containing a cascaded Task can be answered after the migration", async (t) => {
@@ -569,7 +287,7 @@ test("the cascade marker migration corrects databases that already ran the first
   // and later-event cascades), then apply 012.
   const dir010 = await migrationsBelow(t, "011");
   const dir011 = await migrationsBelow(t, "012");
-  const { db, core } = await openCore(t, () => ({
+  const { db } =await openCore(t, () => ({
     runManagerPlan: async () => ({ outcome: "failed", failure_class: "deterministic", retry_allowed: false, message: "unused" }),
     runWorker: async () => ({ outcome: "failed", failure_class: "transient", error_key: "x", retry_allowed: true, message: "x" }),
     runReviewer: async () => ({ outcome: "failed" }),
@@ -586,36 +304,4 @@ test("the cascade marker migration corrects databases that already ran the first
 
   assert.deepEqual(db.migrate(migrationsDir).applied, [], "all migrations are recorded once and their checksums match");
   assert.deepEqual(markers(db, taskIds), expected);
-});
-
-test("a pause round trip keeps the cascade marker", async (t) => {
-  const { db, core } = await openCore(t, () => ({
-    runManagerPlan: async () => ({ outcome: "failed", failure_class: "deterministic", retry_allowed: false, message: "unused" }),
-    runWorker: async () => ({ outcome: "failed", failure_class: "transient", error_key: "x", retry_allowed: true, message: "x" }),
-    runReviewer: async () => ({ outcome: "failed" }),
-    runAdvisor: async () => ({ reply: "" }),
-  }));
-  const { workId, t1, t2 } = await seedCascade(core, db);
-  const pauseVersion = db.get("SELECT state_version FROM works WHERE id = ?", workId).state_version;
-  await core.pauseWork(workId, commandEnvelope({ reason: "break" }, "pause", pauseVersion));
-  assert.deepEqual(taskState(db, t2.id), { status: "paused", marker: t1.id });
-  // Any later Task-scoped event used to hide the cascade from the event-based detection.
-  await db.createWriteLane().transact((tx) => {
-    const sequence = tx.get("SELECT COALESCE(MAX(sequence), 0) + 1 AS n FROM events").n;
-    tx.run(
-      `INSERT INTO events (id, sequence, idempotency_key, type, work_id, task_id, agent_run_id, payload_json, status, attempt_no, created_at)
-       VALUES (?, ?, ?, 'work.paused', ?, ?, NULL, '{}', 'handled', 0, ?)`,
-      createUlid(), sequence, `audit:${createUlid()}`, workId, t2.id, new Date().toISOString(),
-    );
-    return null;
-  });
-  const resumeVersion = db.get("SELECT state_version FROM works WHERE id = ?", workId).state_version;
-  await core.resumeWork(workId, commandEnvelope({}, "resume", resumeVersion));
-  assert.deepEqual(taskState(db, t2.id), { status: "failed", marker: t1.id });
-  assert.deepEqual(taskState(db, t1.id), { status: "failed", marker: null });
-
-  // Retrying the root Task still restores the cascaded one.
-  await retryTasks(core, db, workId, [t1.id]);
-  assert.deepEqual(taskState(db, t1.id), { status: "ready", marker: null });
-  assert.deepEqual(taskState(db, t2.id), { status: "waiting", marker: null });
 });

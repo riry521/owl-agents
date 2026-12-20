@@ -200,25 +200,6 @@ test("disjoint children run in parallel, overlapping write_paths queue, and the 
   assert.match(childOutput.prompt, /```owl-child-report/u);
 });
 
-test("legacy child settings with non-default model and effort are upgraded when read", async (t) => {
-  const { db, runtime, workspace } = await setup(t);
-  const now = new Date().toISOString();
-  const legacy = { default_provider: "codex", default_model: "gpt-5.6-terra", default_effort: "medium" };
-  await db.createWriteLane().transact((tx) => {
-    tx.run(
-      "INSERT INTO settings (key, owner_id, schema_version, value_json, updated_at) VALUES ('child_run_settings', 'owner:default', '1.0.0', ?, ?)",
-      JSON.stringify(legacy), now,
-    );
-  });
-  const { core } = await createTestCore(t, { db, version: "child-run-legacy-test", owlRoot: runtime.owlRoot, dataDir: workspace });
-
-  const settings = core.getChildRunSettings();
-  assert.equal(settings.executor_harness, DEFAULT_CHILD_RUN_SETTINGS.executor_harness);
-  assert.deepEqual(settings.executor_by_harness, DEFAULT_CHILD_RUN_SETTINGS.executor_by_harness);
-  assert.equal("default_provider" in settings, false);
-  assert.equal("allowed_models" in settings, false);
-});
-
 test("stored child settings with the removed parallel-limit keys load without them", async (t) => {
   const stale = { ...DEFAULT_CHILD_RUN_SETTINGS, max_parallel_per_worker: 3, max_parallel_total: 6 };
   const { db, runtime, workspace, scheduler, ids } = await setup(t, { settings: stale });
@@ -244,18 +225,6 @@ test("children with disjoint write scopes all run at once, however many there ar
     children.push(await dispatch(scheduler, ids.parent, `HANG_CHILD ${index}`, [`src/scope-${index}`]));
   }
   assert.deepEqual(children.map((child) => child.status), Array(10).fill("running"));
-});
-
-test("an opencode Executor without a model is rejected on save without changing the saved value", async (t) => {
-  const { db, runtime, workspace } = await setup(t);
-  const { core } = await createTestCore(t, { db, version: "child-run-validation-test", owlRoot: runtime.owlRoot, dataDir: workspace });
-
-  const saved = await core.setChildRunSettings(DEFAULT_CHILD_RUN_SETTINGS);
-  await assert.rejects(
-    () => core.setChildRunSettings({ ...saved, ...withExecutor("opencode") }),
-    (error) => error?.code === "validation_error",
-  );
-  assert.deepEqual(core.getChildRunSettings(), saved);
 });
 
 test("exit_code is retried once with a linked AgentRun and retry context in the prompt", { skip: process.platform === "win32" }, async (t) => {

@@ -150,26 +150,24 @@ function renderWindows(param) {
   return { tree, html: renderToStaticMarkup(tree), advisor: find(tree, (n) => n.type === AdvisorStub), picker: find(tree, (n) => n.type === AdvisorWindowPicker) };
 }
 
-test('lists the generalist and every project window', () => {
+test('lists the generalist and every project window, selects ?window=P and falls back to the generalist with a notice for a missing key', () => {
   const { html } = renderWindows(null);
   assert.match(html, /Owl/);
   assert.match(html, /Alpha/);
   assert.match(html, /Beta/);
   assert.match(html, /#owl-alpha/);
-});
-
-test('?window=P selects P and passes it to AdvisorView', () => {
-  const { html, advisor } = renderWindows('P2');
-  assert.equal(advisor.props.windowKey, 'P2');
-  assert.equal((html.match(/aria-current="page"/g) ?? []).length, 1);
-  assert.match(html, /aria-current="page"[^>]*><span[^>]*>Beta/);
-});
-
-test('a key missing from the list falls back to the generalist with a notice', () => {
-  const { html, advisor } = renderWindows('gone');
-  assert.equal(advisor.props.windowKey, 'general');
-  assert.match(html, /aria-current="page"[^>]*><span[^>]*>Owl/);
-  assert.match(html, /not found/);
+  {
+    const { html, advisor } = renderWindows('P2');
+    assert.equal(advisor.props.windowKey, 'P2');
+    assert.equal((html.match(/aria-current="page"/g) ?? []).length, 1);
+    assert.match(html, /aria-current="page"[^>]*><span[^>]*>Beta/);
+  }
+  {
+    const { html, advisor } = renderWindows('gone');
+    assert.equal(advisor.props.windowKey, 'general');
+    assert.match(html, /aria-current="page"[^>]*><span[^>]*>Owl/);
+    assert.match(html, /not found/);
+  }
 });
 
 test('choosing a window pushes its URL so Back returns to the previous window', () => {
@@ -238,7 +236,7 @@ function sectionOf(provider) {
 const press = (tree, label) => find(tree, (n) => n.type === 'button' && [].concat(n.props.children).includes(label));
 const typeInto = (tree, label, value) => find(tree, (n) => n.type === 'input' && n.props['aria-label'].endsWith(label)).props.onChange({ target: { value } });
 
-test('panel: a section per provider, with the default name prefilled', () => {
+test('panel: a section per provider with the default name prefilled, in a dialog with ChannelSection keyed by provider and window', () => {
   viewData = { 'advisor-window-channels:P1': channelItems };
   state.length = 0; si = 0;
   const html = renderToStaticMarkup(AdvisorChannelPanel({ windowKey: 'P1', onClose() {} }));
@@ -246,6 +244,17 @@ test('panel: a section per provider, with the default name prefilled', () => {
   assert.match(html, /#owl-beta <code>123<\/code>/);
   assert.match(html, /Slack/);
   assert.match(html, /Discord/);
+  {
+    viewData = { 'advisor-window-channels:P1': channelItems };
+    state.length = 0; si = 0;
+    const tree = AdvisorChannelPanel({ windowKey: 'P1', onClose() {} });
+    const html = renderToStaticMarkup(tree);
+    assert.match(html, /role="dialog" aria-modal="true" aria-labelledby="advisor-channel-panel-title"/);
+    assert.doesNotMatch(html, /windowKey=/);
+    const keys = [];
+    find(tree, (n) => { if (typeof n.type === 'function' && n.props.item) keys.push(n.key); return false; });
+    assert.deepEqual(keys, ['slack-P1', 'discord-P1']);
+  }
 });
 
 test('panel: create, bind and rename call the API with the typed values', async () => {
@@ -262,18 +271,6 @@ test('panel: create, bind and rename call the API with the typed values', async 
   await press(bound(), en.advisorWindows.channels.renameButton).props.onClick();
   assert.deepEqual(channelCalls, [['create', 'P1', 'slack', 'my-name'], ['bind', 'P1', 'slack', 'C99'], ['rename', 'P1', 'discord', 'renamed']]);
   assert.equal(refreshed, 3);
-});
-
-test('panel: a dialog, with ChannelSection keyed by provider and window', () => {
-  viewData = { 'advisor-window-channels:P1': channelItems };
-  state.length = 0; si = 0;
-  const tree = AdvisorChannelPanel({ windowKey: 'P1', onClose() {} });
-  const html = renderToStaticMarkup(tree);
-  assert.match(html, /role="dialog" aria-modal="true" aria-labelledby="advisor-channel-panel-title"/);
-  assert.doesNotMatch(html, /windowKey=/);
-  const keys = [];
-  find(tree, (n) => { if (typeof n.type === 'function' && n.props.item) keys.push(n.key); return false; });
-  assert.deepEqual(keys, ['slack-P1', 'discord-P1']);
 });
 
 test('panel: the generalist sees only the note and a Link to /settings', () => {
@@ -297,7 +294,7 @@ test('AdvisorView shows the channel button only with channelControls', () => {
 
 const resolves = (dict, key) => typeof key.split('.').reduce((node, part) => node?.[part], dict) === 'string';
 
-test('channelErrorMessage: missing permission shows what is needed and how to set it up', () => {
+test('channelErrorMessage: missing permission shows what is needed and how to set it up, and every message and step resolves in ja and en', () => {
   const slack = windowsMod.channelErrorMessage('integration_permission_missing', { needed: ['channels:manage'] }, 'slack');
   assert.equal(slack.values.needed, 'channels:manage');
   assert.equal(slack.steps.length, 5);
@@ -306,9 +303,6 @@ test('channelErrorMessage: missing permission shows what is needed and how to se
   const discord = windowsMod.channelErrorMessage('integration_permission_missing', { needed: ['manage_channels'] }, 'discord');
   assert.match(translations(ja)(discord.key, discord.values), /チャンネルの管理/);
   assert.match(translations(en)(discord.key, discord.values), /Manage Channels/);
-});
-
-test('channelErrorMessage: every message and step resolves in ja and en', () => {
   const codes = ['integration_permission_missing', 'channel_bot_not_member', 'integration_not_running', 'integration_rate_limited', 'window_channel_exists',
     'channel_in_use', 'channel_already_bound', 'channel_binding_not_found', 'validation_error', 'channel_name_taken', 'channel_not_found',
     'integration_not_authorized', 'integration_provider_error', 'toString', 'unexpected'];
@@ -647,12 +641,9 @@ function settingsInvite({ saved, typed }) {
   return find(section.type(section.props), (n) => n.type === OwnerInviteButton);
 }
 
-test('owner invite: Settings decides from the saved owner ID, not the typed one', () => {
+test('owner invite: Settings decides from the saved owner ID, not the typed one; the channel panel keeps the button when Slack is stopped, and passes owner_user_id_set', () => {
   assert.equal(settingsInvite({ saved: null, typed: 'U1' }).props.ownerSet, false);
   assert.equal(settingsInvite({ saved: 'U1', typed: '' }).props.ownerSet, true);
-});
-
-test('owner invite: the channel panel keeps the button when Slack is stopped, and passes owner_user_id_set', () => {
   const stopped = (owner) => {
     viewData = { 'advisor-window-channels:P1': [{ ...channelItems[0], running: false, binding: { channel_id: 'C1', display_name: 'owl-alpha' }, owner_user_id_set: owner }] };
     state.length = 0; si = 0;

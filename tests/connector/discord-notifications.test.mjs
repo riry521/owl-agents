@@ -278,30 +278,20 @@ test("a reply to a decision detail message is routed to the decision after resta
   assert.match(replies[0].content, /DECIS1/u);
 });
 
-test("a reply to another user's message under a decision notification is not an answer", async () => {
-  const { connector, requests } = await decisionReplyConnector();
-  await connector.handleMessage({
-    id: "M3", author: { id: "U1", bot: false }, content: "Use the new route", channelId: "D-NOTIFICATIONS",
-    reference: { messageId: "M2" }, fetchReference: async () => ({
-      author: { id: "U2", bot: false }, reference: { messageId: "M1" },
-    }),
-    attachments: new Map(), channel: { isDMBased: () => false, isTextBased: () => true, send: async () => {} },
-  });
+test("a reply to another user's message, or to an unrelated bot message, is not a decision answer", async () => {
+  for (const referenced of [
+    { author: { id: "U2", bot: false }, reference: { messageId: "M1" } },
+    { author: { id: "BOT", bot: true }, reference: { messageId: "OTHER" } },
+  ]) {
+    const { connector, requests } = await decisionReplyConnector();
+    await connector.handleMessage({
+      id: "M3", author: { id: "U1", bot: false }, content: "Use the new route", channelId: "D-NOTIFICATIONS",
+      reference: { messageId: "M2" }, fetchReference: async () => referenced,
+      attachments: new Map(), channel: { isDMBased: () => false, isTextBased: () => true, send: async () => {} },
+    });
 
-  assert.equal(requests.some(({ path }) => path === `/decisions/${DECISION_ID}/answer`), false);
-});
-
-test("a reply to the bot's unrelated message is not a decision answer", async () => {
-  const { connector, requests } = await decisionReplyConnector();
-  await connector.handleMessage({
-    id: "M3", author: { id: "U1", bot: false }, content: "Use the new route", channelId: "D-NOTIFICATIONS",
-    reference: { messageId: "M2" }, fetchReference: async () => ({
-      author: { id: "BOT", bot: true }, reference: { messageId: "OTHER" },
-    }),
-    attachments: new Map(), channel: { isDMBased: () => false, isTextBased: () => true, send: async () => {} },
-  });
-
-  assert.equal(requests.some(({ path }) => path === `/decisions/${DECISION_ID}/answer`), false);
+    assert.equal(requests.some(({ path }) => path === `/decisions/${DECISION_ID}/answer`), false);
+  }
 });
 
 test("connector-authored Discord messages (Advisor replies, acknowledgements, error notices) suppress every mention", async () => {

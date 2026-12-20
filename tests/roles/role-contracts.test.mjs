@@ -995,7 +995,7 @@ test("role prompts keep unrelated existing failures outside Task verification", 
 assert.match(reviewer, /Never send the Task back for a check the Worker cannot run.*Owl's own API/u);
   assert.match(reviewer, /comes only from a Project rule and no criterion matches it, do not invent a criterion_id/u);
   assert.match(reviewer, /Set subject to test_result on any finding about a test or check result/u);
-  assert.match(reviewer, /Never send the Task back, and never report a finding, because of a test the Worker added only to check its own work or because a test asserts a hardcoded value/u);
+  assert.match(reviewer, /a test file named in the report but missing from the workspace is not a finding/u);
   assert.match(reviewer, /do not repeat a passed check, and re-run the commands or searches the evidence names only when the report's evidence and the workspace disagree/u);
   assert.match(reviewer, /run commands only for what Review\.core_checks and Review\.core_tests do not cover/u);
   assert.doesNotMatch(reviewer, /when it matters, re-run the commands/u);
@@ -1182,12 +1182,17 @@ test("test-placement rules appear in the Worker, Manager and Reviewer prompts", 
   await runner.runManagerPlan(managerRequest("replan"));
   const [reviewer, worker, plan, replan] = calls.map((call) => call.prompt);
 
-  assert.match(worker, /add them to the existing feature test file, fix an existing test that checks the same thing, and create a new test file only for a new feature/u);
+  for (const prompt of [worker, plan, replan, reviewer]) assert.match(prompt, /Keep a test only if it is \(1\) the main behavior, \(2\) a guard for money, data or secrets, or \(3\) a regression test for a bug that actually happened/u);
+  assert.match(worker, /record the result in verification\.checks.*never a file you created and then deleted/u);
   assert.match(worker, /run these checks yourself and fix any violation on the spot: `pnpm test:layout`/u);
   for (const manager of [plan, replan]) {
-    assert.match(manager, /add them to the existing feature test file or fix the existing test that checks the same thing; a new test file only for a new feature/u);
+    assert.match(manager, /a Task may keep none/u);
   }
-  assert.match(reviewer, /Never send the Worker back, and never report a finding \(not even a minor one for the backlog\), because of where a test file is placed or because a test duplicates another/u);
+  assert.match(reviewer, /meets none of the three as scope overbuilt and severity major.*Deleting such a test is not a regression/u);
+  assert.doesNotMatch(reviewer, /test placement and duplication are not review findings/u);
+  assert.doesNotMatch(reviewer, /never report a finding, because of a test the Worker added only to check its own work/u);
+
+  for (const manager of [plan, replan]) assert.match(manager, /spec_test only when the criterion asks for a test that must remain and meets one of the three/u);
 });
 
 test("the Worker's check before reporting is the Project setting, else the detected test command, else the project's documentation", async (t) => {
@@ -1198,7 +1203,7 @@ test("the Worker's check before reporting is the Project setting, else the detec
     await runner.runWorker(workerRequest({ worktree: root, report_check_commands: commands }));
     return calls.at(-1).prompt;
   };
-  const placement = /add them to the existing feature test file, fix an existing test that checks the same thing, and create a new test file only for a new feature\./u;
+  const placement = /at the end keep only the ones that meet the test-keeping criteria\./u;
 
   const detectable = await tempDir(t);
   await writeFile(join(detectable, "package.json"), JSON.stringify({ scripts: { test: "vitest run" } }));

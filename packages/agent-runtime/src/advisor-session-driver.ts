@@ -29,7 +29,7 @@ import { readClaudeCompactionSummaries, waitForCompactionSummary } from "./compa
 import { classifyProviderFailure, formatProviderError, isConversationNotFound, RESUME_FAILED_CODE, sessionFailureMessage, turnFailureProviderError, withProviderDetail } from "./provider-error.js";
 import { claudeRateLimitEvidence } from "./rate-limit.js";
 import { SessionActivityTracker } from "./session-activity.js";
-import { buildAgentPermissionArgs, externalJsonBlock, extractWebResearchCapture, reapProcessGroup, releaseTempConfigFiles, type WebResearchTool, signalProcessGroup } from "@owl/shared";
+import { buildAgentPermissionArgs, externalJsonBlock, extractWebResearchCapture, createRunSandbox, reapProcessGroup, releaseTempConfigFiles, type WebResearchTool, signalProcessGroup } from "@owl/shared";
 
 const SUBAGENT_TOOL_NAMES: ReadonlySet<string> = new Set(["Agent"]); // name Claude gives its subagent tool
 const STDERR_RING_BUFFER_BYTES = 8 * 1024;
@@ -254,6 +254,8 @@ export class AdvisorSessionDriver implements ProviderSession {
   private childClosed = false;
   /** The group reap started when the child exited; later stop() calls wait on it instead of signalling a pid that may have been reused. */
   private groupReap: Promise<void> | null = null;
+  /** Replaced by the run sandbox's reap, which also ends marked processes outside the group and removes the run TMPDIR. */
+  private reap: typeof reapProcessGroup = reapProcessGroup;
   private readonly stderrBuffer: string[] = [];
   private stderrBufferBytes = 0;
   private _providerSessionId: string;
@@ -335,16 +337,18 @@ export class AdvisorSessionDriver implements ProviderSession {
     const freshSessionId = request.resume_provider_session_id ?? randomUUID();
     const argv = buildStartArgv(request, executablePath, freshSessionId);
     const [executable, ...args] = argv;
+    const sandbox = createRunSandbox(request.env);
     let child: ChildProcess;
     try {
       child = spawn(executable ?? "", args, {
         cwd: request.cwd,
-        env: { ...request.env },
+        env: sandbox.env,
         shell: false,
         detached: true,
         stdio: ["pipe", "pipe", "pipe"],
       }) as unknown as ChildProcess;
     } catch (cause) {
+      void sandbox.reap(undefined);
       releaseTempConfigFiles(argv);
       throw new Error(formatProviderError("claude", cause));
     }
@@ -358,6 +362,7 @@ export class AdvisorSessionDriver implements ProviderSession {
     child.once("close", release);
     child.once("error", () => { if (child.pid === undefined) release(); });
     const driver = new AdvisorSessionDriver(child, freshSessionId, request.on_unsolicited_reply, request.on_activity, request.on_stdout_line, options.reapGraceMs);
+    driver.reap = sandbox.reap;
     driver.transcriptLocation = {
       configDir: request.env.CLAUDE_CONFIG_DIR || join(request.env.HOME || homedir(), ".claude"),
       cwd: request.cwd,
@@ -503,7 +508,7 @@ export class AdvisorSessionDriver implements ProviderSession {
     });
     this.child.on("close", (code: number | null, signal: NodeJS.Signals | null) => {
       this.childClosed = true;
-      this.groupReap = reapProcessGroup(this.child.pid, { graceMs: this.reapGraceMs });
+      this.groupReap = this.reap(this.child.pid, { graceMs: this.reapGraceMs });
       this.handleExit(code, signal, null);
     });
   }

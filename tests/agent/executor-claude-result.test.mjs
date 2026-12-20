@@ -45,37 +45,23 @@ async function withClaudeOnPath(root, resultJson, run) {
   }
 }
 
-test("a Claude Executor result with is_error true fails even though the process exited cleanly", async (t) => {
-  const root = await tempDir(t, "owl-executor-claude-error-");
-  const result = await withClaudeOnPath(root, { type: "result", is_error: true, result: "boom" }, () =>
-    runExecutor(
-      executorTask("claude-error", "inspect the changes", root),
-      { provider: "claude", model: "claude-sonnet-5", timeout_ms: 1000 },
-    ));
-  assert.equal(result.success, false);
-  assert.match(result.output, /Executor reported an error/);
-});
-
-test("a Claude Executor result with a non-success subtype fails", async (t) => {
-  const root = await tempDir(t, "owl-executor-claude-subtype-");
-  const result = await withClaudeOnPath(root, { type: "result", subtype: "error_max_turns", result: "gave up" }, () =>
-    runExecutor(
-      executorTask("claude-subtype", "inspect the changes", root),
-      { provider: "claude", model: "claude-sonnet-5", timeout_ms: 1000 },
-    ));
-  assert.equal(result.success, false);
-  assert.match(result.output, /Executor reported an error/);
-});
-
-test("a normal Claude Executor result still succeeds", async (t) => {
-  const root = await tempDir(t, "owl-executor-claude-success-");
-  const result = await withClaudeOnPath(root, { type: "result", subtype: "success", result: "all good" }, () =>
-    runExecutor(
-      executorTask("claude-success", "inspect the changes", root),
-      { provider: "claude", model: "claude-sonnet-5", timeout_ms: 1000 },
-    ));
-  assert.equal(result.success, true);
-  assert.equal(result.output, "all good");
+test("a Claude Executor result fails on is_error or a non-success subtype even after a clean exit, and a normal result succeeds", async (t) => {
+  const cases = [
+    { name: "is_error", json: { type: "result", is_error: true, result: "boom" }, success: false },
+    { name: "subtype", json: { type: "result", subtype: "error_max_turns", result: "gave up" }, success: false },
+    { name: "success", json: { type: "result", subtype: "success", result: "all good" }, success: true },
+  ];
+  for (const { name, json, success } of cases) {
+    const root = await tempDir(t, `owl-executor-claude-${name}-`);
+    const result = await withClaudeOnPath(root, json, () =>
+      runExecutor(
+        executorTask(`claude-${name}`, "inspect the changes", root),
+        { provider: "claude", model: "claude-sonnet-5", timeout_ms: 1000 },
+      ));
+    assert.equal(result.success, success, name);
+    if (success) assert.equal(result.output, "all good");
+    else assert.match(result.output, /Executor reported an error/, name);
+  }
 });
 
 test("Claude Executor keeps the hook settings and user instruction exclusions in one settings argument", async (t) => {

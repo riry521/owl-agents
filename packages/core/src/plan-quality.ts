@@ -38,7 +38,7 @@ export function planQualityOutcome(warnings: readonly PlanQualityWarning[], fina
   return warnings.some((warning) => settings.blocking_codes.includes(warning.code)) ? "rejected" : "accepted_with_warnings";
 }
 
-const squeezed = (value: string): string => value.replace(/\s+/gu, "");
+export const squeezed = (value: string): string => value.replace(/\s+/gu, "");
 
 /**
  * Pure quality check of the new and revised Tasks of a plan; reads the criteria fields only (content, check, weight), never splits text.
@@ -105,6 +105,12 @@ export function evaluatePlanQuality(items: readonly TaskPlanItem[], settings: Pl
       const longest = [...lengths].sort((a, b) => b.chars - a.chars).map((entry) => `${entry.id} ${entry.chars}`).join(", ");
       warnings.push({ ...base, code: "acceptance_chars_over", detail: `Task ${base.task_ref}: the acceptance is ${chars} characters in total (limit ${settings.max_acceptance_chars}); characters of text and check per criterion, longest first: ${longest}. Shorten the longest criteria or split the Task.`, measured: chars, threshold: settings.max_acceptance_chars });
     }
+    // Why a declaration and not more patterns: word lists miss every new kind of outside dependency; the Manager knows what decides the verdict.
+    const outside = criteria.filter((criterion) => !forOwner.has(criterion) && criterionRequirement(criterion) !== "goal" && (criterion.outside_state ?? "").trim() !== "");
+    if (outside.length > 0) {
+      const ids = outside.map((criterion) => criterion.id);
+      warnings.push({ ...base, code: "criterion_outside_state_required", detail: `Criteria ${ids.join(", ")} are required but declare an outside_state, so the Task cannot decide them. Make each a goal, or change its check to a stub, fixture or unit test and set outside_state to "".`, measured: ids, threshold: 0 });
+    }
     const external = criteria.filter((criterion) => !forOwner.has(criterion) && criterionRequirement(criterion) !== "goal").map(fields).filter((text) => {
       const remaining = withoutExempt(settings.external_state_exempt_patterns, text);
       return matchesAny(settings.external_state_patterns, remaining) && matchesAny(settings.state_comparison_patterns, remaining);
@@ -145,13 +151,19 @@ export function evaluateCriteriaRelaxation(
     if (record === undefined) errors.push(`Criterion ${before.id} was changed but has no entry in auto_recovery.criteria_relaxations (criterion_id, reason, keeps).`);
     else if (record.reason.trim() === "") errors.push(`Criterion ${before.id}: criteria_relaxations.reason must say why the criterion is loosened.`);
     else if (record.keeps.trim() === "") errors.push(`Criterion ${before.id}: criteria_relaxations.keeps must say what is still checked.`);
-    const blocking = evaluatePlanQuality(
-      [{ title: before.id, type: "code", acceptance: after.text, acceptance_criteria: [{ ...after, id: "AC1" }], necessity: { serves: "-", if_omitted: "-" } }],
-      settings,
-    ).filter((warning) => settings.blocking_codes.includes(warning.code));
+    const blocking = blockingCriterionWarnings(before.id, after, settings);
     if (blocking.length > 0) errors.push(`Criterion ${before.id}: the loosened criterion still fails the plan quality check.\n${formatPlanQualityReason(blocking)}`);
   }
   return errors;
+}
+
+/** The blocking quality warnings of one rewritten criterion, judged alone. */
+export function blockingCriterionWarnings(title: string, criterion: AcceptanceCriterion, settings: PlanQualitySettings, ownerTexts: readonly string[] = []): PlanQualityWarning[] {
+  return evaluatePlanQuality(
+    [{ title, type: "code", acceptance: criterion.text, acceptance_criteria: [{ ...criterion, id: "AC1" }], necessity: { serves: "-", if_omitted: "-" } }],
+    settings,
+    ownerTexts,
+  ).filter((warning) => settings.blocking_codes.includes(warning.code));
 }
 
 export function formatPlanQualityReason(warnings: readonly PlanQualityWarning[]): string {

@@ -194,7 +194,7 @@ export type AttemptTaskObservation =
   | { readonly kind: "external_blocker"; readonly task: AttemptTaskSnapshot; readonly earlierReports: number };
 
 /** Who handles an acceptance defect: the Manager (automatic kind 7 recovery) or the Owner through a Decision. */
-export type AcceptanceDefectRoute = "manager" | "owner" | "disabled" | "exhausted";
+export type AcceptanceDefectRoute = "manager" | "disabled" | "exhausted";
 
 export interface NoProgressGateObservation {
   readonly kind: "no_progress_gate";

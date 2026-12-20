@@ -134,30 +134,31 @@ test("HTTP moves Project-less Works, reallocates the number, preserves state/ver
   }
 });
 
-test("HTTP move requires Owner auth and validates the project payload", async (t) => {
-  const api = await setup(t);
-  if (!api) return;
-  const workId = await createWork(api.core, null, "validation-work");
-  const deniedResponse = await fetch(`${api.server.baseUrl}/api/v1/works/${workId}/project`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(moveCommand(api.project.id, "denied")) });
-  const denied = { status: deniedResponse.status, body: await deniedResponse.json() };
-  assert.equal(denied.status, 401);
-  const invalid = await api.request(`/works/${workId}/project`, { ...moveCommand(api.project.id, "invalid"), payload: { project_id: "not-a-ulid" } });
-  assert.equal(invalid.status, 400);
-  const stale = await api.request(`/works/${workId}/project`, { ...moveCommand(api.project.id, "stale-version"), expected_version: 1 });
-  assert.equal(stale.status, 409);
-  assert.equal(stale.body.error.code, "version_conflict");
-  assert.equal(api.db.get("SELECT project_id FROM works WHERE id = ?", workId).project_id, null);
-});
-
-test("an ExternalCoreAdapter without move support returns dependency_unavailable", async (t) => {
-  const api = await setup(t);
-  if (!api) return;
-  const workId = await createWork(api.core, null, "unsupported-core");
-  api.httpCore.core = new Proxy(api.core, { get(target, property, receiver) { return property === "moveWorkToProject" ? undefined : Reflect.get(target, property, receiver); } });
-  const result = await api.request(`/works/${workId}/project`, moveCommand(api.project.id, "unsupported-key"));
-  assert.equal(result.status, 503);
-  assert.equal(result.body.error.code, "dependency_unavailable");
-  assert.equal(api.db.get("SELECT project_id FROM works WHERE id = ?", workId).project_id, null);
+test("HTTP move requires Owner auth, validates the project payload, and an ExternalCoreAdapter without move support returns dependency_unavailable", async (t) => {
+  {
+    const api = await setup(t);
+    if (!api) return;
+    const workId = await createWork(api.core, null, "validation-work");
+    const deniedResponse = await fetch(`${api.server.baseUrl}/api/v1/works/${workId}/project`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(moveCommand(api.project.id, "denied")) });
+    const denied = { status: deniedResponse.status, body: await deniedResponse.json() };
+    assert.equal(denied.status, 401);
+    const invalid = await api.request(`/works/${workId}/project`, { ...moveCommand(api.project.id, "invalid"), payload: { project_id: "not-a-ulid" } });
+    assert.equal(invalid.status, 400);
+    const stale = await api.request(`/works/${workId}/project`, { ...moveCommand(api.project.id, "stale-version"), expected_version: 1 });
+    assert.equal(stale.status, 409);
+    assert.equal(stale.body.error.code, "version_conflict");
+    assert.equal(api.db.get("SELECT project_id FROM works WHERE id = ?", workId).project_id, null);
+  }
+  {
+    const api = await setup(t);
+    if (!api) return;
+    const workId = await createWork(api.core, null, "unsupported-core");
+    api.httpCore.core = new Proxy(api.core, { get(target, property, receiver) { return property === "moveWorkToProject" ? undefined : Reflect.get(target, property, receiver); } });
+    const result = await api.request(`/works/${workId}/project`, moveCommand(api.project.id, "unsupported-key"));
+    assert.equal(result.status, 503);
+    assert.equal(result.body.error.code, "dependency_unavailable");
+    assert.equal(api.db.get("SELECT project_id FROM works WHERE id = ?", workId).project_id, null);
+  }
 });
 
 test("move rejects terminal states, active Agents and isolated fix work without changing membership or workspace", async (t) => {

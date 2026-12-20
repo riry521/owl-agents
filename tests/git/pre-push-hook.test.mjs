@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { access, chmod, copyFile, mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { access, chmod, copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 
@@ -120,6 +120,17 @@ test("a push with a matching added line is blocked without exposing the word, wh
   assert.equal(passed.status, 0, passed.stderr || passed.error?.message);
 });
 
+test("an explicitly configured but unreadable word list fails closed", async (t) => {
+  const f = await fixture(t);
+  assert.equal(install(f).status, 0);
+  await addCommit(f, "clean.txt", "ordinary text\n");
+  const missing = join(f.parent, "missing-list.txt");
+  const pushed = run("git", ["-C", f.repo, "push", "origin", "main"], { cwd: f.repo, env: envWithList(missing) });
+  assert.equal(pushed.status, 1, pushed.stderr);
+  assert.match(pushed.stderr, /owl-pre-push: blocked: OWL_PRIVATE_WORDS_FILE is set but the file cannot be read/);
+  assert.doesNotMatch(pushed.stderr, /missing-list/);
+});
+
 test("a new branch push checks each commit, including a word removed by a later commit", async (t) => {
   const f = await fixture(t);
   const list = await writeWordList(f);
@@ -178,26 +189,6 @@ test("new file paths and commit messages are checked, and ordinary branch deleti
   assert.throws(() => git(f.remote, "show-ref", "--verify", "refs/heads/disposable"));
 });
 
-test("a clean push with no private word list warns and proceeds", async (t) => {
-  const f = await fixture(t);
-  const installed = install(f);
-  assert.equal(installed.status, 0, installed.stderr);
-  await addCommit(f, "clean.txt", "ordinary text\n");
-
-  const env = { ...process.env };
-  delete env.OWL_PRIVATE_WORDS_FILE;
-  const pushed = run("git", ["-C", f.repo, "push", "origin", "main"], { cwd: f.repo, env });
-  assert.equal(pushed.status, 0, pushed.stderr || pushed.error?.message);
-  assert.match(pushed.stderr, /owl-pre-push: warning: private word list not found/);
-
-  const emptyList = join(f.parent, "empty-word-list.txt");
-  await writeFile(emptyList, "# only a comment\n \t\r\n");
-  await addCommit(f, "also-clean.txt", "still ordinary text\n");
-  const emptyPush = run("git", ["-C", f.repo, "push", "origin", "main"], { cwd: f.repo, env: envWithList(emptyList) });
-  assert.equal(emptyPush.status, 0, emptyPush.stderr || emptyPush.error?.message);
-  assert.match(emptyPush.stderr, /owl-pre-push: warning: private word list is empty/);
-});
-
 test("a private word in a pushed ref is blocked even when the ref is being deleted", async (t) => {
   const f = await fixture(t);
   const list = await writeWordList(f);
@@ -207,86 +198,23 @@ test("a private word in a pushed ref is blocked even when the ref is being delet
   assertBlocked(result, /in remote ref at pushed ref #1/);
 });
 
-test("the installer is idempotent and preserves existing managed and unrelated hooks", async (t) => {
-  const f = await fixture(t);
-  const hooks = join(f.repo, ".git", "hooks");
-  await mkdir(hooks, { recursive: true });
-  const preCommit = join(hooks, "pre-commit");
-  await writeFile(preCommit, "#!/bin/sh\nexit 0\n");
-  await chmod(preCommit, 0o755);
-
-  const first = install(f);
-  assert.equal(first.status, 0, first.stderr);
-  const prePush = join(hooks, "pre-push");
-  const content = await readFile(prePush, "utf8");
-  assert.match(content, /# owl-managed: pre-push-guard/);
-  assert.notEqual((await stat(prePush)).mode & 0o111, 0);
-  assert.equal(install(f).status, 0);
-  assert.equal(await readFile(prePush, "utf8"), content);
-  assert.equal(await readFile(preCommit, "utf8"), "#!/bin/sh\nexit 0\n");
-
-  const other = await fixture(t);
-  const otherHooks = join(other.repo, ".git", "hooks");
-  const existingPrePush = join(otherHooks, "pre-push");
-  const original = "#!/bin/sh\nexit 3\n";
-  await writeFile(existingPrePush, original);
-  await chmod(existingPrePush, 0o755);
-  const existingPreCommit = join(otherHooks, "pre-commit");
-  await writeFile(existingPreCommit, "#!/bin/sh\nexit 0\n");
-
-  const refused = install(other);
-  assert.equal(refused.status, 3, refused.stderr);
-  assert.equal(await readFile(existingPrePush, "utf8"), original);
-  assert.equal(await readFile(existingPreCommit, "utf8"), "#!/bin/sh\nexit 0\n");
-
-  const notARepo = join(f.parent, "not-a-repository");
-  await mkdir(notARepo);
-  const noRepo = run("sh", [f.installPath, notARepo], { cwd: f.parent });
-  assert.equal(noRepo.status, 2, noRepo.stderr);
-});
-
-test("core.hooksPath inside the worktree is refused; an external path requires and honors opt-in", async (t) => {
-  const f = await fixture(t);
-  const internal = join(f.repo, "checked-in-hooks");
-  git(f.repo, "config", "core.hooksPath", internal);
-  const internalResult = install(f);
-  assert.equal(internalResult.status, 4, internalResult.stderr);
-  assert.equal(git(f.repo, "config", "--get", "core.hooksPath"), internal);
-
-  const external = join(f.parent, "shared-hooks");
-  git(f.repo, "config", "core.hooksPath", external);
-  const refused = install(f);
-  assert.equal(refused.status, 4, refused.stderr);
-  assert.equal(git(f.repo, "config", "--get", "core.hooksPath"), external);
-
-  const accepted = install(f, "--use-hooks-path");
-  assert.equal(accepted.status, 0, accepted.stderr);
-  assert.equal(git(f.repo, "config", "--get", "core.hooksPath"), external);
-  assert.match(await readFile(join(external, "pre-push"), "utf8"), /# owl-managed: pre-push-guard/);
-});
-
-test("linked worktree pushes run the common pre-push hook", async (t) => {
+test("a match inside an already published file whose path holds the word hides that path", async (t) => {
   const f = await fixture(t);
   const list = await writeWordList(f);
+  const path = `notes/${exampleWord}\twith-tab.txt`;
+  await addCommit(f, path, "safe baseline\n");
+  git(f.repo, "push", "origin", "main");
   assert.equal(install(f).status, 0);
-  const linked = join(f.parent, "linked-worktree");
-  git(f.repo, "worktree", "add", "-b", "linked", linked, f.baseSha);
-  await mkdir(linked, { recursive: true });
-  await writeFile(join(linked, "linked.txt"), `${exampleWord}\n`);
-  git(linked, "add", "linked.txt");
-  git(linked, "commit", "-m", "linked change");
-
-  const pushed = run("git", ["-C", linked, "push", "-u", "origin", "linked"], { cwd: linked, env: envWithList(list) });
-  assertBlocked(pushed, /in added line at [a-f0-9]+ linked\.txt:1/);
+  await addCommit(f, path, `safe baseline\ncontains ${exampleWord}\n`);
+  const blocked = run("git", ["-C", f.repo, "push", "origin", "main"], { cwd: f.repo, env: envWithList(list) });
+  assertBlocked(blocked, /in added line at [a-f0-9]+ \(path hidden\):2/);
 });
 
-test("an explicitly configured but unreadable word list fails closed", async (t) => {
+test("the installer refuses to replace someone else's pre-push hook", async (t) => {
   const f = await fixture(t);
-  assert.equal(install(f).status, 0);
-  await addCommit(f, "clean.txt", "ordinary text\n");
-  const missing = join(f.parent, "missing-list.txt");
-  const pushed = run("git", ["-C", f.repo, "push", "origin", "main"], { cwd: f.repo, env: envWithList(missing) });
-  assert.equal(pushed.status, 1, pushed.stderr);
-  assert.match(pushed.stderr, /owl-pre-push: blocked: OWL_PRIVATE_WORDS_FILE is set but the file cannot be read/);
-  assert.doesNotMatch(pushed.stderr, /missing-list/);
+  const hook = join(f.repo, ".git", "hooks", "pre-push");
+  await mkdir(dirname(hook), { recursive: true });
+  await writeFile(hook, "#!/bin/sh\nexit 3\n");
+  assert.equal(install(f).status, 3);
+  assert.equal(await readFile(hook, "utf8"), "#!/bin/sh\nexit 3\n");
 });

@@ -245,7 +245,7 @@ Details are in [docs/operations.md](docs/operations.md).
 - **Final report.** The top of a completed Work's detail page shows the Manager's final report: a summary, the test results and the remaining issues.
 - **Markdown viewer.** A Markdown file named in a Work's deliverables or final report, or linked in an Advisor conversation, opens in a viewer with a table of contents. It reads only `.md` files in the Work's Project and the materials folder (up to 2 MiB, never files that may hold secrets). Before the Work is integrated, it shows the Work branch and says the content may still change.
 - **Required and goal criteria.** Each acceptance criterion is either required or a goal. A Work can complete when every required criterion is met, even if a goal is not. The Work detail page lists the goals that were not met, with the reason.
-- **Owner criteria.** Only the summary's `受け入れ条件:` and `目標:` lines and quotes from your instructions and Decision answers become your acceptance criteria. If a criterion depends on state outside the Task, the Reviewer sends it back to the Manager to fix. When the Manager drops one of your criteria, the removal and its reason are recorded. A goal is not checked for outside-state dependence.
+- **Owner criteria.** Only the summary's `受け入れ条件:` and `目標:` lines and quotes from your instructions and Decision answers become your acceptance criteria. If a criterion cannot be verified inside its Task (for example it depends on state outside it), the Worker or Reviewer sends it back to the Manager, who first repairs it without asking you: how it is checked, which Tasks it waits for, or which later Task checks part of it. What you asked for is not reduced; Owl asks you when only a reduction or your own work would settle it, or when automatic repair is off. When repair is used up, an unverifiable required criterion becomes a goal shortfall, listed on the Work page with the reason, instead of a Decision. What Owl changed and why is listed at the end of the final report and in the completion notification. A goal is not checked for outside-state dependence.
 
 ### Keeping it running
 
@@ -742,7 +742,7 @@ default model.
 - **Executable.** Set `OWL_AGY_EXECUTABLE` to an absolute path. When unset, Owl uses `agy`
   from `PATH`.
 - **Models.** The list is the output of `agy models` plus the models added in Settings. The
-  server reads `agy models` at startup. A model that the output does not list can be selected
+  server reads `agy models` at startup and when you press **Refresh** under **Settings → Models**. A model that the output does not list can be selected
   and saved after you add it to **Model Lists** of `agy` under **Providers** in **Settings**.
   An ID that agy does not accept fails at run time.
 - **Effort.** The effort level is part of the model ID, so Effort cannot be selected.

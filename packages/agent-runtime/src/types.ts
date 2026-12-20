@@ -140,6 +140,8 @@ export interface TaskDetail {
   readonly acceptance?: string;
   /** One entry per criterion; a Task planned with a free-text acceptance reads as one legacy criterion (AC1). */
   readonly acceptance_criteria?: readonly StoredAcceptanceCriterion[];
+  /** Reviewer input only: required criteria Core lowered to goals (still unprovable after the Manager's repairs), with the reason. */
+  readonly goals_lowered_by_core?: readonly { readonly criterion_id: string; readonly reason: string }[];
   /** The Manager's notes and necessity for the Task, as separate fields next to `context`. */
   readonly manager_notes?: string | null;
   /** Set when the Task has no stored plan context: `context` then holds the whole text, which may include notes and necessity. */
@@ -160,6 +162,8 @@ export interface TaskDetail {
   readonly replaces?: readonly string[];
   /** Why the Task is needed (Manager plan output and role input; each criterion carries its own too). */
   readonly necessity?: TaskNecessity | null;
+  /** Manager plan output only. Not typed further: Core parses it and sends a bad shape back to the Manager. */
+  readonly auto_recovery?: Readonly<Record<string, unknown>>;
 }
 
 export interface WorkContext {
@@ -244,6 +248,8 @@ export interface ManagerPlanResult {
   readonly work_full_test_run?: boolean;
   /** Replan only: open Tasks the Manager cancels or treats as done. */
   readonly task_actions?: readonly { readonly task_id: string; readonly action: "cancel" | "complete"; readonly reason: string }[];
+  /** Replan only: criteria of defect Tasks the Manager asks the Owner to decide. */
+  readonly owner_needed?: readonly import("@owl/shared").OwnerNeeded[];
 }
 
 /** What a completed Task this one depends on did, as Core hands it to the Worker. */

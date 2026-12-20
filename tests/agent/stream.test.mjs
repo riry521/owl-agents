@@ -16,11 +16,16 @@ test("Claude stream returns the final result and session id without retaining to
   assert.equal(seen.length, 3);
 });
 
-test("Claude stream retains a bounded diagnostic tail without a result", () => {
+test("Claude stream retains a bounded diagnostic tail without a result and never starts mid UTF-8 character",() => {
   const reader = new ClaudeStreamReader(() => {});
   reader.push("noise\n" + JSON.stringify({ type: "user", content: "x".repeat(100000) }) + "\n");
   assert.ok(reader.output().length <= 65536);
   assert.equal(reader.output().includes("noise"), false);
+  const multibyte = new ClaudeStreamReader(() => {});
+  multibyte.push("あ".repeat(30000) + "\n");
+  const out = multibyte.output();
+  assert.equal(out.includes("�"), false);
+  assert.ok(out.startsWith("あ"));
 });
 
 test("Claude stream signals progress for events but not retry-only events", () => {
@@ -60,14 +65,6 @@ test("Claude stream bounds an oversized newline-free line and keeps the next res
   const result = { type: "result", result: "done" };
   reader.push("tail\n" + JSON.stringify(result) + "\n");
   assert.deepEqual(JSON.parse(reader.output()), result);
-});
-
-test("Claude stream tail never starts mid UTF-8 character", () => {
-  const reader = new ClaudeStreamReader(() => {});
-  reader.push("あ".repeat(30000) + "\n");
-  const out = reader.output();
-  assert.equal(out.includes("�"), false);
-  assert.ok(out.startsWith("あ"));
 });
 
 const usageLine = (id, usage, extra = {}) => ({ type: "assistant", message: { id, model: "claude-haiku-5-5", usage, content: [{ type: "text", text: "step" }] }, ...extra });

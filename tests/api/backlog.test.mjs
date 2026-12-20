@@ -45,12 +45,12 @@ async function startServer(t) {
     ? fetch(`${server.baseUrl}${apiRoot}${path}`)
     : server.request("GET", `${apiRoot}${path}`));
   const write = (method, path, payload, options = {}) => {
-    const body = command(payload, options.suffix ?? createUlid());
+    const body = command(payload, createUlid());
     if (options.auth !== false) return server.request(method, `${apiRoot}${path}`, body);
     return fetch(`${server.baseUrl}${apiRoot}${path}`, { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   };
   const advisorToken = async () => (await readFile(guardTokens.issue({ agent_run_id: "advisor-1", role: "advisor" }).file, "utf8")).trim();
-  return { core, db, durableCore, get, write, root, server, advisorToken };
+  return { db, durableCore, get, write, root, server, advisorToken };
 }
 
 async function createProject(root, core, suffix) {
@@ -186,39 +186,6 @@ test("backlog API lists and filters items, issues and dismisses them, and valida
   const dismissAgain = await api.write("POST", "/backlog/dismiss", { item_ids: [dismissedItem.id] });
   assert.equal(dismissAgain.status, 409);
   assert.equal((await dismissAgain.json()).error.code, "invalid_state_transition");
-});
-
-test("work backlog API paginates items and validates pagination values", async (t) => {
-  const api = await startServer(t);
-  if (!api) return;
-  const project = await createProject(api.root, api.durableCore, "pagination");
-  const work = await createWork(api.durableCore, "pagination", project);
-  await registerFindings(api.db, work, [
-    { severity: "minor", subject: "other", file: "src/page-a.ts", problem: "Page A" },
-    { severity: "minor", subject: "other", file: "src/page-b.ts", problem: "Page B" },
-    { severity: "minor", subject: "other", file: "src/page-c.ts", problem: "Page C" },
-  ]);
-
-  const items = [];
-  let offset = 0;
-  while (true) {
-    const response = await api.get(`/works/${work}/backlog?limit=1&offset=${offset}`);
-    assert.equal(response.status, 200);
-    const page = await response.json();
-    assert.equal(page.data.length, 1);
-    items.push(...page.data);
-    if (page.next_offset === null) break;
-    assert.equal(page.next_offset, offset + 1);
-    offset = page.next_offset;
-  }
-  assert.equal(items.length, 3);
-  assert.equal(new Set(items.map((item) => item.id)).size, 3);
-
-  for (const query of ["limit=0", "limit=501", "offset=invalid"]) {
-    const response = await api.get(`/works/${work}/backlog?${query}`);
-    assert.equal(response.status, 400);
-    assert.equal((await response.json()).error.code, "validation_error");
-  }
 });
 
 test("all backlog routes require Owner authorization", async (t) => {

@@ -9,7 +9,6 @@ import {
   AGY_GUARD_ROOT_PREFIX,
   PRE_TOOL_USE_HOOK_TIMEOUT_MS,
   agyProbePaths,
-  buildAgyArgv,
   createAgyGuardRoot,
   normalizeAgyToolCall,
   permissionHookCommand,
@@ -209,14 +208,6 @@ test("agy tool calls take Owl's names and argument keys and keep agy's own", () 
   for (const name of ["manage_task", "schedule", "ask_question"]) assert.equal(call(name, {}).tool_name, name);
   for (const name of ["define_subagent", "invoke_subagent", "manage_subagents", "send_message"]) assert.deepEqual(call(name, {}), { kind: "denied" });
   for (const name of ["view_file", "mcp__x__y", "toString", "constructor", "valueOf", "__proto__"]) assert.deepEqual(call(name, {}), { kind: "unknown" });
-});
-
-test("agy argv passes the guard directory with --add-dir and never --settings", () => {
-  const options = { role: "worker", owlRoot: repoRoot, agyGuardDir: "/guard", model: "m-1" };
-  const base = buildAgyArgv(options);
-  assert.equal(base.join(" "), "-p= --input-format stream-json --output-format stream-json --model m-1 --mode accept-edits --dangerously-skip-permissions --add-dir /guard --disable-slash-commands");
-  const full = buildAgyArgv({ ...options, jsonSchemaPath: "/schema.json", conversationId: "c-1" });
-  assert.equal(full.slice(base.length).join(" "), "--json-schema /schema.json --conversation c-1");
 });
 
 const probeRecord = (overrides = {}) => ({

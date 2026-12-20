@@ -548,7 +548,7 @@ export interface AdvisorWindowChannelState {
 }
 
 export interface AdvisorActivity {
-  state: 'thinking' | 'tool' | 'subagent' | null;
+  state: 'thinking' | 'tool' | 'subagent' | 'compacting' | null;
   tool_name: string | null;
   background_count: number;
 }
@@ -758,6 +758,7 @@ export interface AutoRecoveryView {
     reason: string;
     keeps: string;
     at: string;
+    method: string;
   }[];
 }
 

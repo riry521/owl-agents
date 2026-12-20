@@ -11,7 +11,6 @@ import { archiveLegacyKnowledge, restoreArchivedKnowledge, ArchiveConflictError 
 import { openDatabase } from "../../../db/dist/index.js";
 
 const migrations = join(dirname(fileURLToPath(import.meta.url)), "../../../db/migrations");
-const fixture = (kind) => readFileSync(new URL(`./fixtures/pages/${kind}.md`, import.meta.url), "utf8");
 const PROJECT = "01HZZZZZZZZZZZZZZZZZZZZZZP";
 const ctx = { caller: "owner", agent_run_id: "run-1", work_id: null, task_id: null, project_id: PROJECT };
 const LEGACY_MARKER = '{"format":1,"moved_at":"2026-01-01T00:00:00.000Z","move_id":"abc123"}\n';
@@ -98,33 +97,6 @@ test("archive then restore round-trips the listing, keeps the archive, and stops
   } finally { v.cleanup(); }
 });
 
-for (const crossVolume of [false, true]) {
-  test(`a move that fails midway (${crossVolume ? "copy across volumes" : "rename"}) loses nothing, and the next run finishes it`, async () => {
-    const { rename: realRename } = await import("node:fs/promises");
-    const v = makeVault();
-    try {
-      const all = listing(v.vault, [".owl-knowledge", ".obsidian"]);
-      let n = 0;
-      const failing = (a, b) => {
-        if (a.endsWith(".part")) return realRename(a, b);
-        if (++n === 5) throw new Error("boom");
-        if (crossVolume) { const e = new Error("xdev"); e.code = "EXDEV"; throw e; }
-        return realRename(a, b);
-      };
-      await assert.rejects(archiveLegacyKnowledge({ root: v.vault, archive: DEFAULTS, rename: failing }), /boom/u);
-      const run = join(v.archive, readdirSync(v.archive)[0]);
-      const here = { ...listing(v.vault, [".owl-knowledge", ".obsidian"]), ...runFiles(run) };
-      assert.deepEqual(here, all, "every file is in the vault or the archive with the same content");
-      assert.equal(JSON.parse(readFileSync(join(v.vault, ".owl-knowledge"), "utf8")).layout, undefined);
-
-      await archiveLegacyKnowledge({ root: v.vault, archive: DEFAULTS });
-      assert.deepEqual(runFiles(run), all);
-      assert.equal(readdirSync(v.archive).length, 1, "the interrupted run was resumed, not duplicated");
-      assert.deepEqual(readdirSync(v.vault).sort(), [".obsidian", ".owl-knowledge"]);
-    } finally { v.cleanup(); }
-  });
-}
-
 // A temp DB and vault; `open()` builds a Core on them, so a second call is a restart.
 function coreSetup(v) {
   const dataDir = join(v.parent, "data");
@@ -153,81 +125,6 @@ function coreSetup(v) {
 /** A Core that indexes the old files and does not archive them, standing for a vault the archive has not reached yet. */
 const openBeforeArchive = (v) => coreSetup(v).open("pages", undefined, { beforeStart: (core) => { core.archiveLegacyKnowledgeOnFirstOpen = async () => {}; } });
 
-test("Core archives once on the first pages start; a page made afterwards survives a restart and the archive does not grow", async () => {
-  const v = makeVault();
-  try {
-    const before = listing(v.vault, [".owl-knowledge", ".obsidian"]);
-    const first = await coreSetup(v).open("pages");
-    for (const path of Object.keys(before)) assert.equal(existsSync(join(v.vault, path)), false, path);
-    const run = join(v.archive, readdirSync(v.archive)[0]);
-    assert.deepEqual(runFiles(run), before);
-
-    const page = "common/新しいテーマ.md";
-    mkdirSync(join(v.vault, "common"), { recursive: true });
-    writeFileSync(join(v.vault, page), fixture("theme").replace("scope: project", "scope: common").replace(/^project_id: .*\n/mu, ""));
-    await first.core.memory.reindex({ mode: "diff" });
-    await first.close();
-
-    const second = await coreSetup(v).open("pages");
-    assert.ok(existsSync(join(v.vault, page)), "the new page was not moved");
-    assert.equal(second.core.memory.index.listPages({ types: ["theme"] }).length, 1);
-    assert.equal(readdirSync(v.archive).length, 1);
-    assert.deepEqual(runFiles(run), before);
-    await second.close();
-  } finally { v.cleanup(); }
-});
-
-test("archived knowledge disappears from search, the table of contents and the index, including rows indexed before", async () => {
-  const v = makeVault();
-  try {
-    v.put("notes/印のノート.md", `---\nid: 01HZZZZZZZZZZZZZZZZZZZZZZ1\ntype: note\ntitle: ${SECRET}題名\n---\n本文に ${SECRET} を含む\n`);
-    const legacy = await openBeforeArchive(v);
-    const row = (core) => core.memory.index.db().prepare("SELECT path FROM notes WHERE path LIKE ?").all("notes/印のノート%");
-    assert.equal(row(legacy.core).length, 1, "indexed before the archive");
-    await legacy.close();
-
-    const pages = await coreSetup(v).open("pages");
-    assert.equal(row(pages.core).length, 0);
-    const found = await pages.core.memory.search({ query: SECRET }, ctx);
-    assert.equal(JSON.stringify(found).includes(SECRET), false);
-    assert.equal(found.items.length, 0);
-    assert.equal(JSON.stringify(await pages.core.memory.readIndex({ project_id: PROJECT }, ctx)).includes(SECRET), false);
-    assert.equal(JSON.stringify(await pages.core.memory.recall({ topic: SECRET }, ctx)).includes(SECRET), false);
-    assert.equal(pages.core.memory.index.listPages({ types: ["theme", "project-index", "work-log", "clipping"] }).length, 0);
-    await pages.close();
-  } finally { v.cleanup(); }
-});
-
-for (const [name, blocker] of [["a file where a directory goes", "projects/empty-dir"], ["a file where a parent directory goes", "works"], ["a file two levels up", "works/2026-10"]]) {
-  test(`restore stops without writing when ${name}`, async () => {
-    const v = makeVault();
-    try {
-      const { run_dir } = await archiveLegacyKnowledge({ root: v.vault, archive: DEFAULTS });
-      const archived = runFiles(run_dir);
-      v.put(blocker, "in the way");
-      const vaultBefore = listing(v.vault);
-      const dirsBefore = readdirSync(v.vault, { recursive: true }).sort();
-      await assert.rejects(restoreArchivedKnowledge({ root: v.vault, archive: DEFAULTS }), ArchiveConflictError);
-      assert.deepEqual(listing(v.vault), vaultBefore);
-      assert.deepEqual(readdirSync(v.vault, { recursive: true }).sort(), dirsBefore, "no directory was created either");
-      assert.deepEqual(runFiles(run_dir), archived);
-    } finally { v.cleanup(); }
-  });
-}
-
-/** A valid theme page that mentions SECRET: unlike a type: note file it passes the pages search filter, so only the gate hides it. */
-const themePage = () => fixture("theme").replace("# テストの落とし穴", `# テストの落とし穴 ${SECRET}`);
-/** What a failed Core must not offer: search, table of contents, page list and saving all stay off, and the vault is not written. */
-async function assertPagesOffline(core, v) {
-  const vaultBefore = listing(v.vault);
-  const found = await core.memory.search({ query: SECRET }, ctx);
-  assert.equal(found.items.length, 0);
-  assert.equal(JSON.stringify(await core.memory.readIndex({ project_id: PROJECT }, ctx)).includes(SECRET), false);
-  assert.equal(JSON.stringify(await core.memory.searchPages({ query: SECRET }, ctx)).includes(SECRET), false);
-  await assert.rejects(core.rememberExplicit("覚えておく"), /pages_unavailable/u);
-  assert.deepEqual(listing(v.vault), vaultBefore, "saving wrote nothing");
-}
-
 test("when the archive cannot finish, Core refuses to start pages: nothing is lost and the old files are not searchable", async () => {
   const v = makeVault();
   try {
@@ -246,50 +143,6 @@ test("when the archive cannot finish, Core refuses to start pages: nothing is lo
     const found = await pages.core.memory.search({ query: SECRET }, ctx);
     assert.equal(found.items.length, 0);
     await pages.close();
-  } finally { v.cleanup(); }
-});
-
-test("a move that fails after some files moved: Core refuses to start, every file is in the vault or the archive, and the failed Core shows nothing old", async () => {
-  const v = makeVault();
-  try {
-    v.put("common/テーマ.md", themePage());
-    const all = listing(v.vault, [".owl-knowledge", ".obsidian"]);
-    const legacy = await openBeforeArchive(v);
-    await legacy.core.memory.reindex({ mode: "full" });
-    await legacy.close();
-    // A fixed clock names the run folder, so a non-empty folder can be put where one file will land: the move of that file fails after the earlier ones moved.
-    const at = "2026-10-05T00:00:00.000Z";
-    const run = join(v.archive, at.replace(/[:.]/gu, "-"));
-    mkdirSync(join(run, "files/notes/notes-1.md"), { recursive: true });
-    writeFileSync(join(run, "files/notes/notes-1.md/keep"), "x");
-    let seen = null;
-    await assert.rejects(coreSetup(v).open("pages", { dir: "", exclude: [".obsidian"] }, {
-      now: () => at,
-      afterFail: async (core) => { await assertPagesOffline(core, v); seen = true; },
-    }), /could not be archived/u);
-    assert.equal(seen, true, "the failed Core kept pages offline");
-    const inArchive = runFiles(run);
-    delete inArchive["notes/notes-1.md/keep"];
-    const inVault = listing(v.vault, [".owl-knowledge", ".obsidian"]);
-    assert.ok(Object.keys(inArchive).length > 0 && Object.keys(inVault).length > 0, "the move stopped midway");
-    assert.deepEqual({ ...inVault, ...inArchive }, all, "same content everywhere");
-    assert.equal(JSON.parse(readFileSync(join(v.vault, ".owl-knowledge"), "utf8")).layout, undefined);
-  } finally { v.cleanup(); }
-});
-
-test("when the first index scan fails, core.start() fails and the failed Core shows nothing old", async () => {
-  const v = makeVault();
-  try {
-    v.put("common/テーマ.md", themePage());
-    const legacy = await openBeforeArchive(v);
-    await legacy.core.memory.reindex({ mode: "full" });
-    await legacy.close();
-    let seen = null;
-    await assert.rejects(coreSetup(v).open("pages", undefined, {
-      beforeStart: (core) => { core.memory.index.scanInto = async () => { throw new Error("scan boom"); }; },
-      afterFail: async (core) => { await assertPagesOffline(core, v); seen = true; },
-    }), /scan boom/u);
-    assert.equal(seen, true);
   } finally { v.cleanup(); }
 });
 

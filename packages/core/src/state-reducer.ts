@@ -18,8 +18,8 @@ import {
 } from "./decision-brief";
 import * as AttemptPolicy from "./attempt-policy";
 import { attemptAction, type AttemptDecision, type AttemptReason } from "./attempt-policy";
-import { autoRecoveryLimit, autoRecoveryUsed, criteriaDecisionBrief, immediateDecisionReason, recordAutoRecoveryInTransaction, samePartialReport, withAutoRecoveryTried, type ImmediateDecisionReason } from "./auto-recovery";
-import { criterionRequirement, isManagerCriterion, readStoredAcceptanceCriteria, type StoredAcceptanceCriterion } from "@owl/shared/acceptance-criteria";
+import { autoRecoveryLimit, autoRecoveryUsed, criteriaDecisionBrief, criteriaRecoveryUsed, immediateDecisionReason, recordAutoRecoveryInTransaction, samePartialReport, withAutoRecoveryTried, type ImmediateDecisionReason } from "./auto-recovery";
+import { criterionRequirement, isManagerCriterion, readStoredAcceptanceCriteria, type CriteriaRelaxationMethod, type OwnerNeeded, type StoredAcceptanceCriterion } from "@owl/shared/acceptance-criteria";
 import { ownerLanguage, type OwnerLanguage } from "./owner-language";
 import { replaceWorkPrerequisitesInTransaction, resolveWorkPrerequisiteDecisionInTransaction } from "./work-prerequisites";
 import { flagManagerTrigger, queueManagerTrigger } from "./replan-queue-store.js";
@@ -36,7 +36,8 @@ import { ensureOwner } from "./settings-store";
 export { ensureOwner };
 import { assertAgentRunNotStopped } from "./agent-run-stop";
 import { assignReplacementLineageInTransaction, lineageExternalBlockerReports, lineagePartialReports, previousPartialReport, lineageGenerationCount, lineageReviewAttemptsExcluding, lineageRootOf, lineageUsage, parseLineageReset, restartLineageBudgetInTransaction } from "./task-lineage";
-import { findDependencyCycle, type ReplanPlan, type TaskRevision } from "./replan-plan";
+import { criterionKey, findDependencyCycle, itemAliases, planItemLocalId, type ReplanPlan, type TaskRevision } from "./replan-plan";
+import { failedTaskBrief, pendingAcceptanceDefect } from "./task-context.js";
 import { PROCESS_WAIT_EVENT, validatePrerequisiteSpec, type PrerequisiteSpec } from "@owl/shared/prerequisite";
 import { designerStateAfterRetry, designerStateAtCreation, type AssignedDesigner } from "./designer-assignment.js";
 import { ACCEPTANCE_DEFECT_EVENT, normalizeAcceptanceDefects, workerAcceptanceDefects } from "@owl/shared/acceptance-defect";
@@ -1212,6 +1213,48 @@ export function openTestEnvironmentDecisionInTransaction(
 }
 
 /**
+ * The Manager could not repair a criteria defect without the Owner (owner_needed): open one Decision per Task.
+ * Nothing happens when the plan moved on or the Task is no longer failed with that defect. Returns the opened Decision ids.
+ */
+export function openCriteriaOwnerDecisionInTransaction(
+  transaction: CoreWriteLaneTransaction,
+  input: { readonly workId: string; readonly basePlanRevision: number; readonly needed: readonly OwnerNeeded[]; readonly now: string },
+): string[] {
+  const work = transaction.get<{ plan_revision: number }>("SELECT plan_revision FROM works WHERE id = ?", input.workId);
+  if (work?.plan_revision !== input.basePlanRevision) return [];
+  const language = ownerLanguage(transaction);
+  return [...new Set(input.needed.map((entry) => entry.task_id))].flatMap((taskId) => {
+    const task = transaction.get<{ title: string; status: string; acceptance: string; acceptance_criteria_json: string | null }>(
+      "SELECT title, status, acceptance, acceptance_criteria_json FROM tasks WHERE id = ? AND work_id = ?", taskId, input.workId);
+    if (task?.status !== "failed" || !pendingAcceptanceDefect(transaction, taskId)) return [];
+    const needed = input.needed.filter((entry) => entry.task_id === taskId);
+    const stored = readStoredAcceptanceCriteria(task.acceptance_criteria_json, task.acceptance);
+    const reported = normalizeAcceptanceDefects(failedTaskBrief(transaction, taskId)?.acceptance_defects);
+    const quotes: Record<string, string> = {};
+    const defects = needed.map((entry) => {
+      const criterion = stored.find((candidate) => candidate.id === entry.criterion_id);
+      if (criterion?.origin?.quote) quotes[criterion.id] = criterion.origin.quote;
+      const named = reported.filter((defect) => defect.criterion_id === entry.criterion_id);
+      return {
+        criterion_id: entry.criterion_id,
+        criterion: criterion?.text ?? "",
+        reason: (named.length > 0 ? named : reported).map((defect) => defect.reason).filter((line) => line !== "").join(" "),
+        detail: entry.detail,
+      };
+    });
+    const brief = criteriaDecisionBrief({ taskTitle: task.title, variant: "owner_needed", defects, quotes }, language);
+    const immediate = needed.some((entry) => entry.cause === "cost" || entry.cause === "irreversible") ? "irreversible_operation" : "owner_criteria";
+    reduceTaskInTransaction(transaction, taskId, { event: "decision.opened", payload: { blocks_task: true, issuer: "core", reason: brief.reason } });
+    const decisionId = ensureCoreDecision(
+      transaction, input.workId, [taskId],
+      withAutoRecoveryTried(transaction, brief, { workId: input.workId, taskIds: [taskId] }, language, immediate), input.now,
+    );
+    blockWorkWhenNoTaskCanMoveInTransaction(transaction, input.workId, brief.reason);
+    return [decisionId];
+  });
+}
+
+/**
  * Stop a Task whose no_progress_count reached progress_guard.no_progress_limit:
  * records task.no_progress_limited and opens the Owner Decision (Work goes to
  * judgement_waiting). Returns false, changing nothing, when the Task is under
@@ -1496,24 +1539,13 @@ function latestFindingProblems(findingsJson: string | undefined): string[] {
 }
 
 /**
- * Who handles a criteria defect: the Manager only when every criterion it names was made by a Manager (origin manager),
- * automatic recovery is on, and its limit for this Task's lineage is not used up. Anything else goes to the Owner.
- * A criterion the report does not name by id counts as every criterion of the Task; one with no origin counts as the Owner's.
+ * Who handles a criteria defect: the Manager first, whoever made the criteria, since the plan checks keep what the Owner
+ * asked for. Core asks the Owner itself only when automatic repair is off or its limit is used up.
  */
-function acceptanceDefectRoute(transaction: CoreWriteLaneTransaction, row: TaskRow, payload: JsonObject): AttemptPolicy.AcceptanceDefectRoute {
-  const stored = readStoredAcceptanceCriteria(row.acceptance_criteria_json, row.acceptance);
-  const defects = normalizeAcceptanceDefects(payload.defects);
-  if (defects.length === 0) return "owner";
-  const named: StoredAcceptanceCriterion[] = defects.flatMap((defect) => {
-    if (defect.criterion_id === "") return stored;
-    const match = stored.find((criterion) => criterion.id === defect.criterion_id);
-    return match === undefined ? [{ ...stored[0], origin: undefined }] : [match];
-  });
-  if (named.some((criterion) => !isManagerCriterion(criterion))) return "owner";
-  const kind = "criteria_too_strict";
-  if (autoRecoveryLimit(transaction, kind) <= 0) return "disabled";
-  const target = { kind: "task", id: lineageRootOf(transaction, row.id) } as const;
-  return autoRecoveryUsed(transaction, kind, target) >= autoRecoveryLimit(transaction, kind) ? "exhausted" : "manager";
+export function acceptanceDefectRoute(transaction: Parameters<typeof criteriaRecoveryUsed>[0] & Parameters<typeof autoRecoveryLimit>[0], taskId: string): AttemptPolicy.AcceptanceDefectRoute {
+  const limit = autoRecoveryLimit(transaction, "criteria_too_strict");
+  if (limit <= 0) return "disabled";
+  return criteriaRecoveryUsed(transaction, taskId) >= limit ? "exhausted" : "manager";
 }
 
 const RUN_RESULT_EVENTS: ReadonlySet<string> = new Set([
@@ -1582,7 +1614,7 @@ export function reduceTaskInTransaction(
     ? previousFixSpots(transaction, row.id, reviewFocus.same_spot_threshold - 1)
     : undefined;
   const fixerSettings = fixerEscalation(transaction);
-  const acceptanceRoute = command.event === ACCEPTANCE_DEFECT_EVENT ? acceptanceDefectRoute(transaction, row, objectPayload(command)) : undefined;
+  const acceptanceRoute = command.event === ACCEPTANCE_DEFECT_EVENT ? acceptanceDefectRoute(transaction, row.id) : undefined;
   // A quarantine fix Task never recovers automatically: it ends failed without a Decision (below).
   const lineageTarget = { kind: "task", id: lineageRootOf(transaction, row.id) } as const;
   const hasTry = (kind: "output_format" | "budget_exhausted" | "partial_repeated"): boolean =>
@@ -1594,7 +1626,7 @@ export function reduceTaskInTransaction(
   };
   let result = reduceTask(row, command, { acceptanceRoute, reviewLimits: reviewLimits(transaction), reviewFocus, fixerEscalation: fixerSettings, fixHistory, lineage, externalBlocker, partial, autoRecovery, reviewAttemptsBase: reset?.review_attempts, refundedBase: reset?.review_attempts_refunded });
   if (acceptanceRoute === "manager" && result.changed) {
-    // Kind 7 recovery: the Manager is asked to loosen the criteria it wrote. The attempt is counted here, once per defect report.
+    // Kind 7 recovery: the Manager is asked to repair the criteria. The attempt is counted here, once per defect report.
     const defectPayload = objectPayload(command);
     recordAutoRecoveryInTransaction(transaction, {
       kind: "criteria_too_strict",
@@ -1888,10 +1920,10 @@ export function reduceTaskInTransaction(
       const defects = normalizeAcceptanceDefects(payload.defects);
       const quotes: Record<string, string> = {};
       for (const criterion of stored) if (criterion.origin?.quote) quotes[criterion.id] = criterion.origin.quote;
-      const criteriaBrief = criteriaDecisionBrief({ taskTitle: row.title, variant: acceptanceRoute === "exhausted" ? "exhausted" : "owner", defects, quotes }, language);
+      const criteriaBrief = criteriaDecisionBrief({ taskTitle: row.title, variant: acceptanceRoute === "exhausted" ? "exhausted" : "not_tried", defects, quotes }, language);
       const criteriaTried = withAutoRecoveryTried(
         transaction, criteriaBrief, { workId: row.work_id, taskIds: [row.id] }, language,
-        acceptanceRoute === "owner" ? "owner_criteria" : acceptanceRoute === "disabled" ? "recovery_disabled" : null,
+        acceptanceRoute === "disabled" ? "recovery_disabled" : null,
       );
       ensureCoreDecision(transaction, row.work_id, [row.id], criteriaTried, result.next.updated_at);
       blockWorkWhenNoTaskCanMoveInTransaction(transaction, row.work_id, criteriaBrief.reason);
@@ -2701,9 +2733,12 @@ export function applyReplanInTransaction(
 
   // L1: a retried Task's depends_on replaces its dependencies. Edges into a
   // replaced Task are re-pointed below like every other dependent's.
+  const addedDependencies = new Map<string, string[]>();
   for (const taskId of [...plan.reopenIds, ...reviseIds]) {
     const dependsOn = plan.revisions.get(taskId)?.depends_on;
     if (dependsOn === undefined) continue;
+    const before = new Set(transaction.all<{ depends_on_task_id: string }>("SELECT depends_on_task_id FROM task_dependencies WHERE task_id = ?", taskId).map((row) => row.depends_on_task_id));
+    addedDependencies.set(taskId, dependsOn.map((dependency) => "task_id" in dependency ? dependency.task_id : registeredId(dependency.new_task)).filter((id) => !before.has(id)));
     transaction.run("DELETE FROM task_dependencies WHERE task_id = ?", taskId);
     for (const dependency of dependsOn) {
       const dependencyId = "task_id" in dependency ? dependency.task_id : registeredId(dependency.new_task);
@@ -2713,6 +2748,36 @@ export function applyReplanInTransaction(
       }
       transaction.run("INSERT OR IGNORE INTO task_dependencies (task_id, depends_on_task_id) VALUES (?, ?)", taskId, dependencyId);
     }
+  }
+
+  // moved_to names new Tasks by the Manager's ids; the record keeps the registered ones.
+  const registeredAlias = new Map(plan.newItems.flatMap((item, index) => itemAliases(item, index)
+    .map((alias) => [alias, registeredId(planItemLocalId(item, index))] as const)));
+  const dropped = new Set((plan.criterionRecords ?? []).filter((record) => record.method === "dropped_by_owner").map((record) => criterionKey(record.task_id, record.criterion_id)));
+  const revisionLinks = (taskId: string): RevisionLinks => ({ addedDependsOn: addedDependencies.get(taskId) ?? [], registeredAlias, dropped });
+  // Written before the revisions below, so that following a criterion never applies these to a move made by this same replan.
+  for (const record of plan.criterionRecords ?? []) {
+    appendEventInTransaction(transaction, {
+      type: "criteria.relaxed",
+      idempotencyKey: `criteria-${record.method}:${record.task_id}:${record.criterion_id}:${workId}:${guard.base_plan_revision}`,
+      workId,
+      taskId: record.task_id,
+      payload: {
+        schema_version: 1,
+        task_id: record.task_id,
+        lineage_root_id: lineageRootOf(transaction, record.task_id),
+        criterion_id: record.criterion_id,
+        original: criterionDetail(record.criterion),
+        reason: "",
+        keeps: "",
+        method: record.method,
+        owner_criterion: true,
+        base_plan_revision: guard.base_plan_revision,
+        ...(record.moved_to === undefined ? {} : { moved_to: [{ task_id: registeredAlias.get(record.moved_to.task_id) ?? record.moved_to.task_id, criterion_id: record.moved_to.criterion_id }] }),
+        ...(record.owner_quote === undefined ? {} : { owner_quote: record.owner_quote }),
+      },
+      now,
+    });
   }
 
   // Supersede: retire each replaced Task; its dependents wait for its own replacements.
@@ -2780,7 +2845,7 @@ export function applyReplanInTransaction(
       },
     });
     const revision = plan.revisions.get(taskId);
-    if (revision) applyTaskRevisionInTransaction(transaction, workId, taskId, revision, guard, now);
+    if (revision) applyTaskRevisionInTransaction(transaction, workId, taskId, revision, guard, revisionLinks(taskId), now);
     const designer = designerStateAfterRetry(
       before,
       { type: revision?.type ?? before.type, assigned_designer: revision?.assigned_designer },
@@ -2803,7 +2868,7 @@ export function applyReplanInTransaction(
       event: "task.revised",
       payload: { dependencies_completed: taskDependenciesCompletedInTransaction(transaction, taskId) },
     });
-    applyTaskRevisionInTransaction(transaction, workId, taskId, plan.revisions.get(taskId)!, guard, now);
+    applyTaskRevisionInTransaction(transaction, workId, taskId, plan.revisions.get(taskId)!, guard, revisionLinks(taskId), now);
   }
 
   restoreCascadedDependentsInTransaction(transaction, workId);
@@ -2813,6 +2878,17 @@ export function applyReplanInTransaction(
   return { registered, reopened: [...plan.reopenIds], replacements, cancelled_decision_ids: cancelledDecisionIds, stopped_task_ids: stoppedTaskIds, revised: [...reviseIds] };
 }
 
+/** What a revision's record needs beyond the revision: the dependencies it added and the ids its new Tasks were registered under. */
+interface RevisionLinks {
+  readonly addedDependsOn: readonly string[];
+  readonly registeredAlias: ReadonlyMap<string, string>;
+  /** criterionKey of each criterion the Owner dropped: its one record is dropped_by_owner, not a relaxation. */
+  readonly dropped: ReadonlySet<string>;
+}
+
+const criterionDetail = (criterion: StoredAcceptanceCriterion): JsonObject =>
+  ({ text: criterion.text, check: criterion.check, check_weight: criterion.check_weight, kind: criterion.kind ?? "work_check", requirement: criterionRequirement(criterion) });
+
 /** Write the Manager's revised instructions into the Task row and record the criteria it relaxed. Shared by the retry of a failed Task and the in-place revision of a stopped one. */
 function applyTaskRevisionInTransaction(
   transaction: CoreWriteLaneTransaction,
@@ -2820,6 +2896,7 @@ function applyTaskRevisionInTransaction(
   taskId: string,
   revision: TaskRevision,
   guard: ReplanApplyGuard,
+  links: RevisionLinks,
   now: string,
 ): void {
   const originalTask = transaction.get<{ acceptance: string; acceptance_criteria_json: string | null }>("SELECT acceptance, acceptance_criteria_json FROM tasks WHERE id = ?", taskId);
@@ -2839,7 +2916,7 @@ function applyTaskRevisionInTransaction(
     now,
     taskId,
   );
-  if (originalTask) recordCriteriaRelaxations(transaction, workId, taskId, originalTask, revision, guard, now);
+  if (originalTask) recordCriteriaRelaxations(transaction, workId, taskId, originalTask, revision, guard, links, now);
 }
 
 /**
@@ -2853,6 +2930,7 @@ function recordCriteriaRelaxations(
   original: { readonly acceptance: string; readonly acceptance_criteria_json: string | null },
   revision: NonNullable<ReplanPlan["revisions"] extends ReadonlyMap<string, infer R> ? R : never>,
   guard: ReplanApplyGuard,
+  links: RevisionLinks,
   now: string,
 ): void {
   const relaxations = revision.criteria_relaxations ?? [];
@@ -2860,13 +2938,17 @@ function recordCriteriaRelaxations(
   const before = readStoredAcceptanceCriteria(original.acceptance_criteria_json, original.acceptance);
   const lineageRoot = lineageRootOf(transaction, taskId);
   const target = { kind: "task", id: lineageRoot } as const;
-  const detail = (criterion: StoredAcceptanceCriterion): JsonObject =>
-    ({ text: criterion.text, check: criterion.check, check_weight: criterion.check_weight, kind: criterion.kind ?? "work_check", requirement: criterionRequirement(criterion) });
   const relaxed: JsonObject[] = [];
   for (const record of relaxations) {
     const was = before.find((criterion) => criterion.id === record.criterion_id);
     const now_ = revision.acceptance_criteria.find((criterion) => criterion.id === record.criterion_id);
-    if (!was || !now_ || (was.text === now_.text && was.check === now_.check && criterionRequirement(was) === criterionRequirement(now_))) continue;
+    if (!was || !now_ || links.dropped.has(criterionKey(taskId, record.criterion_id))) continue;
+    if (was.text === now_.text && was.check === now_.check && criterionRequirement(was) === criterionRequirement(now_) && links.addedDependsOn.length === 0) continue;
+    const movedTo = (record.moved_to ?? []).flatMap((ref) => {
+      const id = links.registeredAlias.get(ref.task_id);
+      return id === undefined ? [] : [{ task_id: id, criterion_id: ref.criterion_id }];
+    });
+    const method: CriteriaRelaxationMethod | null = movedTo.length > 0 ? "later_task" : was.check !== now_.check ? "check" : links.addedDependsOn.length > 0 ? "depends_on" : null;
     appendEventInTransaction(transaction, {
       type: "criteria.relaxed",
       idempotencyKey: `criteria-relaxed:${taskId}:${record.criterion_id}:${workId}:${guard.base_plan_revision}`,
@@ -2877,13 +2959,17 @@ function recordCriteriaRelaxations(
         task_id: taskId,
         lineage_root_id: lineageRoot,
         criterion_id: record.criterion_id,
-        original: detail(was),
-        relaxed: detail(now_),
+        original: criterionDetail(was),
+        relaxed: criterionDetail(now_),
         reason: record.reason,
         keeps: record.keeps,
         trigger: guard.partial_repeated_task_ids?.includes(taskId) ? "partial_repeated" : "acceptance_defect",
         attempt_no: autoRecoveryUsed(transaction, "criteria_too_strict", target),
         manager_agent_run_id: guard.manager_agent_run_id ?? null,
+        ...(method === null ? {} : { method }),
+        owner_criterion: !isManagerCriterion(was),
+        ...(movedTo.length === 0 ? {} : { moved_to: movedTo }),
+        ...(links.addedDependsOn.length === 0 ? {} : { added_depends_on: [...links.addedDependsOn] }),
       },
       now,
     });

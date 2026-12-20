@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import http from "node:http";
-import { OPENCODE_EVENT_STALL_MS, OPENCODE_MIN_SUPPORTED_VERSION, OPENCODE_STARTUP_TIMEOUT_MS, isSupportedOpencodeVersion, reapProcessGroup } from "@owl/shared";
+import { OPENCODE_EVENT_STALL_MS, OPENCODE_MIN_SUPPORTED_VERSION, OPENCODE_STARTUP_TIMEOUT_MS, createRunSandbox, isSupportedOpencodeVersion } from "@owl/shared";
 
 // Written on node:http: @opencode/client needs effect and solid-js as peers and calls itself a private generation target.
 
@@ -207,9 +207,10 @@ export function createOpencodeClient(url: string, password: string, eventStallMs
 export async function startOpencodeServer(input: StartOpencodeServerInput): Promise<OpencodeServer> {
   const password = input.env.OPENCODE_PASSWORD;
   if (!password) throw new OpencodeStartError("opencode_start_failed", "OPENCODE_PASSWORD is missing from the serve environment.");
+  const sandbox = createRunSandbox(input.env);
   const child = spawn(input.executable, ["serve", "--stdio", "--port", "0", "--print-logs", "--log-level", "warn"], {
     cwd: input.cwd,
-    env: { ...input.env },
+    env: sandbox.env,
     shell: false,
     detached: true,
     stdio: ["pipe", "pipe", "pipe"],
@@ -234,6 +235,7 @@ export async function startOpencodeServer(input: StartOpencodeServerInput): Prom
     }
   };
   if (pid === undefined) {
+    void sandbox.reap(undefined);
     const result = await exited;
     throw new OpencodeStartError("opencode_start_failed", `opencode could not be started: ${result.stderr_tail}`);
   }
@@ -293,13 +295,14 @@ export async function startOpencodeServer(input: StartOpencodeServerInput): Prom
       exited,
       async stop(graceMs: number) {
         child.stdin!.end();
-        await reapProcessGroup(pid, { graceMs });
+        await sandbox.reap(pid, { graceMs });
         await exited;
       },
       kill,
     };
   } catch (error) {
     kill();
+    await sandbox.reap(pid, { graceMs: 0 });
     await exited;
     throw error;
   }

@@ -60,8 +60,8 @@ export function registerQuarantineBacklogInTransaction(tx: CoreWriteLaneTransact
   const lines = rows.map((row) => `- ${row.file}: ${row.failures_json}`).join("\n");
   const problem = ja ? `base でも落ちていて隔離されているテストがあります:\n${lines}` : `Tests that also fail on the base are quarantined:\n${lines}`;
   const suggestion = ja
-    ? "コード側の不具合ならコードを、テスト側が古いならテストを直す。テストを消すのは仕様自体がなくなったときだけ。"
-    : "If the code is defective, fix the code; if the test is outdated, fix the test. Delete a test only when the specification itself is gone.";
+    ? "コード側の不具合ならコードを、テスト側が古いならテストを直す。テストを消すのは、仕様自体がなくなったときか、残す基準（主な動き・お金データ秘密の保護・実際の不具合の再発防止）に合わないときだけ。"
+    : "If the code is defective, fix the code; if the test is outdated, fix the test. Delete a test only when the specification itself is gone or the test meets none of the keep criteria (main behavior, guard for money/data/secrets, regression of a real bug).";
   const open = tx.get<{ id: string }>("SELECT id FROM backlog_items WHERE project_id = ? AND source = 'test_quarantine' AND status IN ('open', 'in_progress') LIMIT 1", projectId);
   if (open) {
     tx.run("UPDATE backlog_items SET problem = ?, updated_at = ? WHERE id = ?", problem, now, open.id);

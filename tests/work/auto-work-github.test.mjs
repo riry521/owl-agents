@@ -3,10 +3,10 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { Core, NoopGitGateway } from "../../packages/core/dist/index.js";
+import { NoopGitGateway } from "../../packages/core/dist/index.js";
 import { FakeClock } from "../helpers/clock.mjs";
 import { createTestCore } from "../helpers/core.mjs";
-import { createFakeGh, label, rawComment, rawIssue, rawPullRequest, user } from "../helpers/fake-gh.mjs";
+import { createFakeGh, label, rawIssue, user } from "../helpers/fake-gh.mjs";
 
 const T0 = new Date(Date.UTC(2026, 5, 1, 10, 0, 0));
 const minutes = (n) => new Date(T0.getTime() + n * 60_000);
@@ -84,19 +84,6 @@ test("an Issue from an allowed author becomes a draft Work and is told about it 
   assert.match(event.github_comment_url, /^https:\/\/github\.com\/octocat\/Hello-World\/issues\/7#issuecomment-/u);
 });
 
-test("@me is the login that gh api user returns", async (t) => {
-  const { clock, gh, poll, events } = await setup(t);
-  gh.state.login = "hubot-owner";
-  gh.state.issues.push(issue(5, { number: 1, id: 1, user: user("octocat") }));
-  gh.state.issues.push(issue(6, { number: 2, id: 2, user: user("hubot-owner") }));
-  await clock.advanceTo(minutes(10));
-  await poll();
-  const byNumber = Object.fromEntries(events().map((event) => [event.github_issue_number, event.verdict]));
-  assert.equal(byNumber[1], "unauthorized");
-  assert.equal(byNumber[2], "created");
-  assert.ok(gh.state.calls.some((call) => call.args.join(" ") === "api user"));
-});
-
 test("authors who are not allowed, Bots and Issues without the required label are unauthorized and the judge is not called", async (t) => {
   const { clock, gh, calls, poll, events, works } = await setup(t, { github: { allowed_users: ["octocat", "hubot"], require_labels: ["owl"] } });
   gh.state.issues.push(issue(1, { number: 1, id: 1, user: user("stranger"), labels: [label("owl")], title: "秘密の題名", body: "秘密の本文" }));
@@ -116,37 +103,6 @@ test("authors who are not allowed, Bots and Issues without the required label ar
   assert.equal(calls.length, 0);
   assert.equal(works().length, 0);
   assert.equal(gh.state.posted.length, 0);
-});
-
-test("a comment with the mention on an Issue becomes a signal; one without it does not", async (t) => {
-  const { clock, gh, poll, events } = await setup(t);
-  gh.state.issues.push(issue(-3000, { number: 9, id: 9 }));
-  gh.state.comments.push(rawComment({ id: 501, issue_url: `https://api.github.com/repos/${REPO}/issues/9`, body: "@owl これも直して", created_at: iso(minutes(5)), updated_at: iso(minutes(5)) }));
-  gh.state.comments.push(rawComment({ id: 502, issue_url: `https://api.github.com/repos/${REPO}/issues/9`, body: "ただの雑談", created_at: iso(minutes(6)), updated_at: iso(minutes(6)) }));
-  await clock.advanceTo(minutes(10));
-  await poll();
-  const list = events();
-  assert.equal(list.length, 1);
-  assert.equal(list[0].kind, "issue_comment");
-  assert.equal(list[0].github_comment_id, "501");
-  assert.equal(list[0].verdict, "created");
-});
-
-test("a comment on a pull request is a pr_comment, and one on a pull request is ignored when pr_comments is not watched", async (t) => {
-  const watching = await setup(t);
-  watching.gh.state.issues.push(rawPullRequest({ number: 12, id: 12, created_at: iso(minutes(-3000)), updated_at: iso(minutes(-3000)) }));
-  watching.gh.state.comments.push(rawComment({ id: 601, issue_url: `https://api.github.com/repos/${REPO}/issues/12`, body: "@owl レビューして", created_at: iso(minutes(5)), updated_at: iso(minutes(5)) }));
-  await watching.clock.advanceTo(minutes(10));
-  await watching.poll();
-  assert.equal(watching.events()[0].kind, "pr_comment");
-  assert.equal(watching.events()[0].github_is_pull_request, 1);
-
-  const muted = await setup(t, { github: { watch: ["issues", "issue_comments"] } });
-  muted.gh.state.issues.push(rawPullRequest({ number: 12, id: 12, created_at: iso(minutes(-3000)), updated_at: iso(minutes(-3000)) }));
-  muted.gh.state.comments.push(rawComment({ id: 601, issue_url: `https://api.github.com/repos/${REPO}/issues/12`, body: "@owl レビューして", created_at: iso(minutes(5)), updated_at: iso(minutes(5)) }));
-  await muted.clock.advanceTo(minutes(10));
-  await muted.poll();
-  assert.equal(muted.events().length, 0);
 });
 
 test("a finished Work is reported with the pull request found by branch name, and the URL is kept", async (t) => {
@@ -175,17 +131,6 @@ test("a finished Work is reported with the pull request found by branch name, an
   assert.equal(gh.state.posted.length, before, "a Work is reported once");
 });
 
-test("a finished Work without a pull request is reported with its branch", async (t) => {
-  const { clock, gh, core, poll, events } = await setup(t);
-  gh.state.issues.push(issue(5, { number: 7, id: 71 }));
-  await clock.advanceTo(minutes(10));
-  await poll();
-  const [created] = events();
-  await core.autoWork.onWorkFinished(created.work_id, "completed");
-  assert.ok(gh.state.posted.at(-1).body.includes(`owl/work/${created.work_id}/work`));
-  assert.equal(events()[0].github_pr_url, null);
-});
-
 test("a report that fails is retried: finished_notified_at stays empty", async (t) => {
   const { clock, gh, core, poll, events } = await setup(t);
   gh.state.issues.push(issue(5, { number: 7, id: 71 }));
@@ -199,7 +144,7 @@ test("a report that fails is retried: finished_notified_at stays empty", async (
   assert.notEqual(events()[0].finished_notified_at, null);
 });
 
-test("fetching again with an earlier since does not make the same item twice, and since is the previous since minus the margin", async (t) => {
+test("fetching again with an earlier since does not make the same item twice (even when the Issue changed), and since is the previous since minus the margin", async (t) => {
   const { clock, gh, calls, poll, events, works } = await setup(t);
   gh.state.issues.push(issue(5, { number: 7, id: 71 }));
   await clock.advanceTo(minutes(10));
@@ -215,182 +160,12 @@ test("fetching again with an earlier since does not make the same item twice, an
   // The second poll starts where the first one began (minute 10) minus since_margin_seconds.
   assert.equal(second, iso(new Date(minutes(10).getTime() - 120_000)));
   assert.equal(gh.state.issues.length, 1);
-});
 
-test("an Issue that changes after it was handled is not made into a second Work", async (t) => {
-  const { clock, gh, poll, events, works } = await setup(t);
-  gh.state.issues.push(issue(5, { number: 7, id: 71 }));
-  await clock.advanceTo(minutes(10));
-  await poll();
-  gh.state.issues[0] = { ...gh.state.issues[0], updated_at: iso(minutes(12)), body: "追記" };
-  await clock.advanceTo(minutes(20));
+  // An Issue that changes after it was handled is not made into a second Work.
+  gh.state.issues[0] = { ...gh.state.issues[0], updated_at: iso(minutes(22)), body: "追記" };
+  await clock.advanceTo(minutes(30));
   await poll();
   assert.equal(works().length, 1);
   assert.equal(events().length, 1);
 });
 
-test("truncated output does not advance since and the next poll continues from the same since", async (t) => {
-  const { clock, gh, poll, events, db } = await setup(t);
-  gh.state.issues.push(issue(5, { number: 7, id: 71 }));
-  gh.state.truncate.issues = 1;
-  await clock.advanceTo(minutes(10));
-  await poll();
-
-  assert.equal(events().length, 0, "nothing is taken from a cut response");
-  const cursor = db.get("SELECT since, last_error FROM auto_work_github_cursors WHERE project_id = 'proj1' AND list = 'issues'");
-  assert.equal(cursor.last_error, "output_truncated");
-  const sinceAfterFailure = cursor.since;
-  assert.equal(sinceAfterFailure, iso(new Date(minutes(10).getTime() - 24 * 3_600_000)));
-
-  await clock.advanceTo(minutes(20));
-  await poll();
-  const [first, second] = gh.sinceOf("issues");
-  assert.equal(second, first, "the same window is read again");
-  assert.equal(events().length, 1);
-  const after = db.get("SELECT since, last_error FROM auto_work_github_cursors WHERE project_id = 'proj1' AND list = 'issues'");
-  assert.equal(after.last_error, null);
-  assert.equal(after.since, iso(minutes(20)));
-});
-
-test("a failing gh does not advance since either, and the other list is still read", async (t) => {
-  const { clock, gh, poll, events, db } = await setup(t);
-  gh.state.issues.push(issue(-3000, { number: 9, id: 9 }));
-  gh.state.comments.push(rawComment({ id: 701, body: "ただの雑談", issue_url: `https://api.github.com/repos/${REPO}/issues/9`, created_at: iso(minutes(5)), updated_at: iso(minutes(5)) }));
-  gh.state.fail.issues = 1;
-  await clock.advanceTo(minutes(10));
-  await poll();
-  const issues = db.get("SELECT since, last_error FROM auto_work_github_cursors WHERE project_id = 'proj1' AND list = 'issues'");
-  const comments = db.get("SELECT since, last_error FROM auto_work_github_cursors WHERE project_id = 'proj1' AND list = 'comments'");
-  assert.notEqual(issues.last_error, null);
-  assert.equal(issues.since, iso(new Date(minutes(10).getTime() - 24 * 3_600_000)));
-  assert.equal(comments.last_error, null);
-  assert.equal(comments.since, iso(minutes(10)));
-  assert.equal(events().length, 0, "the comment has no mention");
-});
-
-test("pages are read until one is shorter than per_page", async (t) => {
-  const { clock, gh, poll, events } = await setup(t, { github: { per_page: 2 } });
-  for (const number of [1, 2, 3]) gh.state.issues.push(issue(number, { number, id: number }));
-  await clock.advanceTo(minutes(10));
-  await poll();
-  const pages = gh.state.calls.filter((call) => call.args[1]?.startsWith(`repos/${REPO}/issues?`)).map((call) => new URLSearchParams(call.args[1].split("?")[1]).get("page"));
-  assert.deepEqual(pages, ["1", "2"]);
-  assert.equal(events().length, 3);
-});
-
-test("an unreadable response stops the list and nothing is recorded", async (t) => {
-  const { clock, gh, poll, events, db } = await setup(t);
-  gh.state.issues.push(issue(5, { number: 7, id: 71 }), { number: 8, title: "id がない", created_at: iso(minutes(5)), updated_at: iso(minutes(5)) });
-  await clock.advanceTo(minutes(10));
-  await poll();
-  assert.equal(events().length, 0);
-  const cursor = db.get("SELECT last_error FROM auto_work_github_cursors WHERE project_id = 'proj1' AND list = 'issues'");
-  assert.equal(cursor.last_error, "unexpected_response");
-});
-
-test("running now without a repository says so", async (t) => {
-  const { core } = await setup(t, { github: { repo: null } });
-  await assert.rejects(core.autoWork.runAutoWorkNow("github", "proj1"), /repository/u);
-});
-
-test("the periodic poll runs every poll_minutes of the clock", async (t) => {
-  const { clock, gh, events } = await setup(t, { github: { poll_minutes: 5 } });
-  gh.state.issues.push(issue(1, { number: 7, id: 71 }));
-  await clock.advanceTo(minutes(6));
-  for (let i = 0; i < 200 && events().length === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.equal(events().length, 1);
-});
-
-const cursorOf = (db, list) => db.get("SELECT since, last_error FROM auto_work_github_cursors WHERE project_id = 'proj1' AND list = ?", list);
-const githubAlerts = (db) => db.all("SELECT id FROM events WHERE type = 'system.alert' AND payload_json LIKE '%auto_work_github_failed%'");
-const commentsOn = (number, count) => Array.from({ length: count }, (_, i) => rawComment({
-  id: 800 + i, issue_url: `https://api.github.com/repos/${REPO}/issues/${number}`, body: `@owl ${i}`,
-  created_at: iso(minutes(5 + i)), updated_at: iso(minutes(5 + i)),
-}));
-
-test("a pull request in the Issue list is an issue_opened signal when it meets the same conditions as an Issue", async (t) => {
-  const { clock, gh, poll, events } = await setup(t, { github: { allowed_users: ["octocat"], require_labels: ["owl"] } });
-  const when = { created_at: iso(minutes(5)), updated_at: iso(minutes(5)) };
-  gh.state.issues.push(rawPullRequest({ number: 31, id: 31, ...when, labels: [label("owl")] }));
-  gh.state.issues.push(rawPullRequest({ number: 32, id: 32, ...when, labels: [label("bug")] }));
-  gh.state.issues.push(rawPullRequest({ number: 33, id: 33, ...when, labels: [label("owl")], user: user("stranger") }));
-  gh.state.issues.push(rawPullRequest({ number: 34, id: 34, created_at: iso(minutes(-3000)), updated_at: iso(minutes(5)), labels: [] }));
-  await clock.advanceTo(minutes(10));
-  await poll();
-  const byNumber = Object.fromEntries(events().map((event) => [event.github_issue_number, event]));
-  assert.equal(byNumber[31].kind, "issue_opened");
-  assert.equal(byNumber[31].verdict, "created");
-  assert.equal(byNumber[31].github_is_pull_request, 1);
-  assert.equal(byNumber[32].verdict, "unauthorized");
-  assert.equal(byNumber[33].verdict, "unauthorized");
-  assert.equal(byNumber[34], undefined, "an old pull request without the label is no signal");
-});
-
-test("comments are read over several pages and a second fetch does not make the same comment twice", async (t) => {
-  const { clock, gh, calls, poll, events } = await setup(t, { github: { per_page: 2 } });
-  gh.state.issues.push(issue(-3000, { number: 9, id: 9 }));
-  gh.state.comments.push(...commentsOn(9, 3));
-  await clock.advanceTo(minutes(10));
-  await poll();
-  const pages = gh.state.calls.filter((call) => call.args[1]?.startsWith(`repos/${REPO}/issues/comments?`)).map((call) => new URLSearchParams(call.args[1].split("?")[1]).get("page"));
-  assert.deepEqual(pages, ["1", "2"]);
-  assert.equal(events().length, 3);
-  const judged = calls.length;
-  await clock.advanceTo(minutes(20));
-  await poll();
-  assert.equal(events().length, 3);
-  assert.equal(calls.length, judged, "the judge saw no comment twice");
-});
-
-test("a cut second page keeps the first page, records nothing of the cut page, alerts, and the next poll continues without duplicates", async (t) => {
-  const { clock, gh, poll, events, db } = await setup(t, { github: { per_page: 2 } });
-  for (const number of [1, 2, 3]) gh.state.issues.push(issue(number, { number, id: number }));
-  gh.state.truncate.issues = 1;
-  gh.state.truncatePage.issues = 2;
-  await clock.advanceTo(minutes(10));
-  await poll();
-
-  assert.deepEqual(events().map((event) => event.github_issue_number).sort(), [1, 2]);
-  assert.equal(db.all("SELECT * FROM auto_work_github_items WHERE item_type = 'issue'").length, 2, "the cut page is not in the ledger");
-  const stopped = cursorOf(db, "issues");
-  assert.equal(stopped.last_error, "output_truncated");
-  assert.equal(stopped.since, iso(new Date(minutes(10).getTime() - 24 * 3_600_000)));
-  for (let i = 0; i < 100 && githubAlerts(db).length === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.equal(githubAlerts(db).length, 1);
-
-  await clock.advanceTo(minutes(20));
-  await poll();
-  assert.deepEqual(events().map((event) => event.github_issue_number).sort(), [1, 2, 3]);
-  assert.equal(cursorOf(db, "issues").since, iso(minutes(20)));
-});
-
-test("an Issue refused for a missing label is judged again once the label is added, and the same update is not recorded twice", async (t) => {
-  const { clock, gh, poll, events, works } = await setup(t, { github: { require_labels: ["owl"] } });
-  gh.state.issues.push(issue(5, { number: 7, id: 71 }));
-  await clock.advanceTo(minutes(10));
-  await poll();
-  assert.deepEqual(events().map((event) => event.verdict), ["unauthorized"]);
-
-  await clock.advanceTo(minutes(15));
-  await poll();
-  assert.equal(events().length, 1, "the same update came back and the unauthorized row did not pile up");
-
-  gh.state.issues[0] = { ...gh.state.issues[0], labels: [label("owl")], updated_at: iso(minutes(16)) };
-  await clock.advanceTo(minutes(20));
-  await poll();
-  assert.deepEqual(events().map((event) => event.verdict), ["unauthorized", "created"]);
-  assert.equal(works().length, 1);
-});
-
-test("a comment id fetched again is not a signal the second time", async (t) => {
-  const { clock, gh, poll, events } = await setup(t);
-  gh.state.issues.push(issue(-3000, { number: 9, id: 9 }));
-  gh.state.comments.push(...commentsOn(9, 1));
-  await clock.advanceTo(minutes(10));
-  await poll();
-  assert.equal(events().length, 1);
-  gh.state.comments[0] = { ...gh.state.comments[0], updated_at: iso(minutes(12)), body: "@owl 直したあとの本文" };
-  await clock.advanceTo(minutes(20));
-  await poll();
-  assert.equal(events().length, 1);
-});

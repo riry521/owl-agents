@@ -88,12 +88,13 @@ test("decision.opened shows the auto-recovery summary as its own field, at most 
   assert.equal(field(render("en")), undefined);
 });
 
-test("work.completed adds one line about relaxed acceptance criteria only when there are any", () => {
+test("work.completed carries the lines about what Owl decided; a payload without them keeps the relaxed-criteria count", () => {
   const relaxed = [{ criterion_id: "AC1" }, { criterion_id: "AC2" }];
+  const lines = ["進め方で Owl が決めたこと: 1 件", "- Build: 後の Task で確かめます（理由: ここでは動かせないため）"];
+  assert.equal(formatWorkCompletionSummary({ task_count: 2, criteria_relaxations: relaxed, owl_decision_lines: lines }, "ja"), ["Task 2件", ...lines].join("\n"));
+  assert.equal(formatWorkCompletionSummary({ task_count: 2, criteria_relaxations: relaxed, owl_decision_lines: [] }, "ja"), "Task 2件");
   assert.equal(formatWorkCompletionSummary({ task_count: 2, criteria_relaxations: relaxed }, "ja"), "Task 2件\n緩めた受け入れ条件: 2 件。Work の画面で見られます。");
   assert.equal(formatWorkCompletionSummary({ task_count: 2, criteria_relaxations: relaxed }, "en"), "2 tasks\nRelaxed acceptance criteria: 2. See the Work screen.");
-  assert.equal(formatWorkCompletionSummary({ criteria_relaxations: relaxed }, "ja"), "緩めた受け入れ条件: 2 件。Work の画面で見られます。");
-  assert.equal(formatWorkCompletionSummary({ task_count: 2, criteria_relaxations: [] }, "ja"), "Task 2件");
   assert.equal(formatWorkCompletionSummary({}, "ja"), null);
 });
 
@@ -223,12 +224,6 @@ test("work-less system.alert and provider.* cards are unchanged by work_title", 
   assert.equal(alert.body, "Notice");
   assert.equal(alert.footer, null);
   assert.equal(alert.fallbackText, "⚠️ システム通知: Notice");
-  const resumed = buildNotificationCard(event("provider.resumed", { provider: "Anthropic", work_title: "X" }), CARD_CTX("ja"));
-  assert.equal(resumed.fallbackText, "▶️ 処理を再開しました: Anthropic");
-  assert.equal(resumed.footer, null);
-});
-
-test("provider.paused / provider.resumed cards are identical with and without work_title", () => {
   const payloads = {
     "provider.paused": { provider: "Anthropic", resume_at: "2025-01-01T12:00:00Z", resume_source: "reported" },
     "provider.resumed": { provider: "Anthropic" },

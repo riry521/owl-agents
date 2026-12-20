@@ -13,8 +13,3 @@ export function elapsedParts(iso, now) {
   const minutes = Math.floor(seconds / 60);
   return minutes < 60 ? { unit: "minutes", count: minutes } : { unit: "hours", count: Math.floor(minutes / 60) };
 }
-
-/** argv を空白でつなぐ。無ければ null。 @param {unknown} command */
-export function commandText(command) {
-  return Array.isArray(command) && command.length > 0 ? command.join(" ") : null;
-}

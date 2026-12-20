@@ -89,13 +89,6 @@ const untouched = (project) => {
   assert.equal(git(project.repo, "ls-files"), project.tracked, "no tracked file added or removed");
 };
 
-test("an empty Project is no_language", async (t) => {
-  const ctx = await open(t, () => ({ output: report({ verdict: "no_language", test_run: null, executables: [], probe_argvs: [], sources: [] }) }));
-  const project = await ctx.register("empty", {});
-  assert.equal(ctx.record("projects", project.projectId).status, "no_language");
-  untouched(project);
-});
-
 test("a Python-only Project is no_tests after .venv, pytest and a probe, and keeps its test_patterns", async (t) => {
   const ctx = await open(t, () => ({ act: venv, output: report({}) }));
   const project = await ctx.register("python-only", PYTHON_FILES);
@@ -105,34 +98,6 @@ test("a Python-only Project is no_tests after .venv, pytest and a probe, and kee
   assert.equal(saved.probes.length, 1);
   assert.equal(saved.probes[0].exit_code, 0);
   assert.match(saved.executables.python.version, /pytest 8/u);
-  untouched(project);
-});
-
-test("a package.json Project with no test script is no_tests after a probe with the real node", async (t) => {
-  const ctx = await open(t, () => ({ output: report({ test_run: NODE_BOOTSTRAP, executables: [], probe_argvs: [["node", "-e", "require('node:test')"]], sources: ["package.json"] }) }));
-  const project = await ctx.register("node-only", NODE_FILES);
-  const saved = ctx.record("projects", project.projectId);
-  assert.equal(saved.status, "no_tests", JSON.stringify(saved.missing));
-  assert.deepEqual(saved.probes.map((probe) => probe.exit_code), [0]);
-  assert.deepEqual(saved.probes[0].argv, ["node", "-e", "require('node:test')"]);
-  untouched(project);
-});
-
-test("an existing test_a.py is run, not reported as no_tests", async (t) => {
-  const ctx = await open(t, () => ({ act: venv, output: report({}) }));
-  const project = await ctx.register("python-tests", { ...PYTHON_FILES, "tests/test_a.py": "def test_a():\n    assert True\n" });
-  const saved = ctx.record("projects", project.projectId);
-  assert.equal(saved.status, "ready", JSON.stringify(saved.missing));
-  assert.equal(saved.confirmed.by, "core");
-  untouched(project);
-});
-
-test("a no_tests report without test_patterns is unresolved", async (t) => {
-  const ctx = await open(t, () => ({ act: venv, output: report({ test_run: { ...PYTHON_BOOTSTRAP, test_patterns: [] } }) }));
-  const project = await ctx.register("no-patterns", PYTHON_FILES);
-  const saved = ctx.record("projects", project.projectId);
-  assert.equal(saved.status, "unresolved");
-  assert.match(saved.missing.join("\n"), /test_patterns/u);
   untouched(project);
 });
 

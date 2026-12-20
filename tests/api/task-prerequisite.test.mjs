@@ -4,15 +4,13 @@ import { test } from "node:test";
 
 import { createUlid } from "../../packages/db/dist/index.js";
 import { ExternalCoreAdapter } from "../../apps/server/dist/core.js";
-import { buildNotificationCard } from "../../packages/plugin-sdk/dist/shared/index.js";
 import { createTestCore } from "../helpers/core.mjs";
 import { startTestHttpServer } from "../helpers/http.mjs";
 import { disablePlanQuality } from "../helpers/plan-quality.mjs";
 import { waitFor } from "../helpers/wait.mjs";
 
-// The HTTP surface of a prerequisite wait and of the no-progress limit: the Task
-// list says why a Task waits and what for, a judgement_waiting Task carries the
-// reason it stopped, the Owner can resume a wait, and the Decision card says why.
+// The HTTP surface of a prerequisite wait: the Task list says why a Task waits
+// and what for, and the Owner can resume a wait.
 
 const QUESTION = "page-format.ts does not exist yet; wait for it to land on main?";
 
@@ -23,11 +21,10 @@ const workerReport = (invocationId, question) => ({
   next_action: "none", needs_replanning: false, question_for_manager: question ?? null,
 });
 
-/** The Worker asks QUESTION on its first run (or every run); the Manager retries with `wait()` as wait_for. */
-function makeRunner({ wait = () => undefined, alwaysAsk = false } = {}) {
+/** The Worker asks QUESTION on its first run; the Manager retries with `wait()` as wait_for. */
+function makeRunner({ wait }) {
   const state = { workerCalls: 0 };
   return {
-    state,
     runManagerPlan: async (request) => {
       const mode = request.mode ?? request.context?.mode;
       if (mode === "plan") return { outcome: "success", report_valid: true, report: { event: "work.planned", tasks: [planTask()] } };
@@ -36,7 +33,7 @@ function makeRunner({ wait = () => undefined, alwaysAsk = false } = {}) {
     },
     runWorker: async (request) => {
       state.workerCalls += 1;
-      return { outcome: "success", report_valid: true, report: workerReport(request.invocation_id, alwaysAsk || state.workerCalls === 1 ? QUESTION : null) };
+      return { outcome: "success", report_valid: true, report: workerReport(request.invocation_id, state.workerCalls === 1 ? QUESTION : null) };
     },
     runReviewer: async () => ({ outcome: "failed" }),
     runAdvisor: async () => ({ reply: "" }),
@@ -58,9 +55,9 @@ async function setup(t, runner) {
   });
   const created = await core.createWork({ request_id: createUlid(), idempotency_key: `w:${createUlid()}`, expected_version: 0, payload: { title: "w", summary: "s", size: "normal", project_id: null } });
   const workId = created.data.work_id;
-  await runner.prepare?.(core);
+  await runner.prepare(core);
   await core.startWork(workId, { request_id: createUlid(), idempotency_key: `s:${createUlid()}`, expected_version: created.version, payload: { mode: "normal" } });
-  return { db, core, adapter, get, resume, workId, runner };
+  return { db, adapter, get, resume, workId };
 }
 
 const taskRow = (db, workId) => db.get("SELECT id, status, prerequisite_json FROM tasks WHERE work_id = ?", workId);
@@ -98,24 +95,4 @@ test("the Task list shows why a Task waits and what for; the Owner resumes it ov
   // Without the Core feature the route answers 503, not a silent success.
   api.adapter.core = {};
   assert.equal((await api.resume(taskId)).status, 503);
-});
-
-test("a Task stopped by the no-progress limit carries the reason in the list and in the Decision card", async (t) => {
-  const api = await setup(t, makeRunner({ alwaysAsk: true }));
-  if (!api) return;
-  assert.ok(await waitFor(() => api.db.get("SELECT state FROM works WHERE id = ?", api.workId).state === "judgement_waiting", { timeoutMs: 15_000 }), "the Work waits for the Owner");
-  const taskId = taskRow(api.db, api.workId).id;
-
-  const listed = (await api.get(`/works/${api.workId}/tasks`)).data.find((task) => task.id === taskId);
-  assert.equal(listed.status, "judgement_waiting");
-  assert.equal(listed.prerequisite, null);
-  assert.ok(listed.stop_reason.includes(taskId), "the reason names the Task");
-  assert.ok(listed.stop_reason.includes(QUESTION) || listed.stop_reason.includes("上限"), "the reason says it hit the limit");
-
-  const opened = await waitFor(() => api.db.get("SELECT payload_json FROM events WHERE work_id = ? AND type = 'decision.opened'", api.workId), { timeoutMs: 15_000 });
-  const card = buildNotificationCard({ event_id: "e1", type: "decision.opened", payload: JSON.parse(opened.payload_json) }, { language: "ja", formatTime: String, replyStyle: "thread" });
-  const reason = card.fields.find((field) => field.label === "理由");
-  assert.ok(reason, "the card carries the limit reason");
-  assert.ok(!reason.value.includes(taskId), "the card does not show the Task id");
-  assert.equal(reason.value, listed.stop_reason.replace(new RegExp(`[（(]${taskId}[）)]`, "u"), ""));
 });

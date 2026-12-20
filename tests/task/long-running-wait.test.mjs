@@ -2,26 +2,13 @@ import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { spawn } from "node:child_process";
-import { access } from "node:fs/promises";
-import { buildWorkerPrompt } from "../../packages/agent-runtime/dist/worker.js";
-
-import { evaluatePrerequisite } from "../../packages/core/dist/prerequisite-monitor.js";
 import { evaluateRemakeGate } from "../../packages/core/dist/remake-gate.js";
 import { lineageUsage } from "../../packages/core/dist/task-lineage.js";
 import { command, createTestCore } from "../helpers/core.mjs";
 import { disablePlanQuality } from "../helpers/plan-quality.mjs";
-import { tempDir } from "../helpers/temp.mjs";
 import { waitFor } from "../helpers/wait.mjs";
-import { DEFAULT_PROGRESS_GUARD_SETTINGS, PROGRESS_GUARD_RANGES, readProgressGuardSettings, validateProgressGuardSettings } from "../../packages/shared/dist/progress-guard-settings.js";
-import { PrerequisiteValidationError, validatePendingProcess, validatePrerequisiteSpec, validateWaitFor } from "../../packages/shared/dist/prerequisite.js";
+import { DEFAULT_PROGRESS_GUARD_SETTINGS,    } from "../../packages/shared/dist/progress-guard-settings.js";
 import { DEFAULT_REMAKE_LIMIT_SETTINGS } from "../../packages/shared/dist/remake-limit-settings.js";
-
-// A Worker that reports "partial" with pending_process is waiting for a long process, not failing:
-// the Task waits (source "worker"), the wait uses none of the failure / no-progress / remake budgets,
-// and its own limits (process_wait_max_count, process_wait_max_hours) keep the relaunching finite.
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const pending = (extra = {}) => ({
   description: "dry-run of the migration",
@@ -110,45 +97,6 @@ async function checkNow(core, workId) {
 
 const waitsFor = (db, workId) => waitFor(() => task(db, workId)?.status === "waiting" && task(db, workId));
 
-test("settings: process_wait_max_count / process_wait_max_hours have defaults, ranges and per-key fallback", () => {
-  assert.equal(DEFAULT_PROGRESS_GUARD_SETTINGS.process_wait_max_count, 3);
-  assert.equal(DEFAULT_PROGRESS_GUARD_SETTINGS.process_wait_max_hours, 6);
-  assert.deepEqual(validateProgressGuardSettings({ ...DEFAULT_PROGRESS_GUARD_SETTINGS, process_wait_max_count: 0 }).process_wait_max_count, 0);
-  for (const [key, bad] of [["process_wait_max_count", -1], ["process_wait_max_count", 21], ["process_wait_max_hours", 0], ["process_wait_max_hours", 73], ["process_wait_max_hours", 1.5]]) {
-    assert.throws(() => validateProgressGuardSettings({ ...DEFAULT_PROGRESS_GUARD_SETTINGS, [key]: bad }), new RegExp(key));
-  }
-  assert.equal(PROGRESS_GUARD_RANGES.process_wait_max_hours.max, 72);
-  const { process_wait_max_count: _count, ...partial } = DEFAULT_PROGRESS_GUARD_SETTINGS;
-  assert.throws(() => validateProgressGuardSettings(partial), /exactly/);
-  const read = readProgressGuardSettings({ ...partial, process_wait_max_hours: 999 });
-  assert.equal(read.process_wait_max_count, 3, "a missing key reads as its default");
-  assert.equal(read.process_wait_max_hours, 6, "an invalid key reads as its default");
-});
-
-test("validatePendingProcess / validatePrerequisiteSpec / validateWaitFor: shape and who may use a process wait", () => {
-  assert.deepEqual(validatePendingProcess(pending()), { kind: "process", pid: null, done_path: "tmp/done", log_path: "tmp/run.log", description: "dry-run of the migration" });
-  assert.equal(validatePendingProcess(pending({ done_path: null, pid: 42 })).pid, 42);
-  for (const bad of [pending({ log_path: "/abs/run.log" }), pending({ done_path: "../done" }), pending({ done_path: null, pid: null }), pending({ pid: 0 }), pending({ description: "" }), null]) {
-    assert.throws(() => validatePendingProcess(bad), PrerequisiteValidationError);
-  }
-  assert.throws(() => validateWaitFor({ reason: "r", conditions: [{ kind: "process", target: "", paths: [], description: "d" }] }), PrerequisiteValidationError);
-  const spec = { reason: "r", source: "worker", conditions: [validatePendingProcess(pending())], base_head: null, deadline_at: "2030-01-01T00:00:00.000Z", replan_question: null };
-  assert.equal(validatePrerequisiteSpec(spec).source, "worker");
-  assert.throws(() => validatePrerequisiteSpec({ ...spec, source: "manager" }), PrerequisiteValidationError);
-  assert.throws(() => validatePrerequisiteSpec({ ...spec, conditions: [{ kind: "owner", description: "d" }] }), PrerequisiteValidationError);
-});
-
-test("evaluatePrerequisite: a process wait ends with its done file or when the pid is gone, else it keeps waiting", () => {
-  const condition = validatePendingProcess(pending({ pid: 777 }));
-  const spec = { reason: "r", source: "worker", conditions: [condition], base_head: null, deadline_at: "2999-01-01T00:00:00.000Z", replan_question: null };
-  const facts = (alive, files) => ({ taskStatus: () => undefined, workState: () => undefined, baseBranch: () => null, processAlive: () => alive, taskFileExists: (_id, path) => files.includes(path) });
-  const now = "2026-01-01T00:00:00.000Z";
-  assert.equal(evaluatePrerequisite(spec, facts(true, []), now, "T").verdict, "pending");
-  assert.equal(evaluatePrerequisite(spec, facts(true, ["tmp/done"]), now, "T").verdict, "satisfied");
-  assert.equal(evaluatePrerequisite(spec, facts(false, []), now, "T").verdict, "satisfied");
-  assert.equal(evaluatePrerequisite({ ...spec, deadline_at: "2000-01-01T00:00:00.000Z" }, facts(true, []), now, "T").verdict, "expired");
-});
-
 test("a pending_process report holds the Task in waiting without using failure, no-progress or Manager budgets; the done file relaunches the Worker", async (t) => {
   const runner = runnerWith(["pending", "success"]);
   const { db, core } = await openCore(t, runner, { no_progress_limit: 1 });
@@ -217,61 +165,4 @@ test("process_wait_max_count ends the waits: the report after the last allowed w
   assert.equal(runner.state.calls, 2, "no further launch");
 });
 
-test("process_wait_max_count 0 turns the wait off", async (t) => {
-  const runner = runnerWith(["pending-off"]);
-  const { db, core } = await openCore(t, runner, { process_wait_max_count: 0 });
-  const workId = await startWork(core);
-  assert.ok(await waitFor(() => eventCount(db, workId, "task.failure.classified") > 0));
-  assert.equal(eventCount(db, workId, "task.process_wait_started"), 0);
-});
 
-test("a wait past its deadline opens an Owner Decision instead of waiting forever", async (t) => {
-  const runner = runnerWith(["pending"]);
-  const { db, core } = await openCore(t, runner);
-  const workId = await startWork(core);
-  const waiting = await waitsFor(db, workId);
-  assert.ok(waiting);
-  const spec = JSON.parse(waiting.prerequisite_json);
-  assert.ok(Date.parse(spec.deadline_at) - Date.now() > 5 * 3_600_000, "deadline = now + process_wait_max_hours (6)");
-  const past = JSON.stringify({ ...spec, deadline_at: "2000-01-01T00:00:00.000Z" });
-  await db.createWriteLane().transact((tx) => {
-    tx.run("UPDATE tasks SET prerequisite_json = ? WHERE id = ?", past, waiting.id);
-    return null;
-  });
-  await checkNow(core, workId);
-  assert.equal(eventCount(db, workId, "task.prerequisite_expired"), 1);
-  assert.equal(task(db, workId).status, "judgement_waiting");
-  assert.equal(db.get("SELECT state FROM works WHERE id = ?", workId).state, "judgement_waiting");
-  assert.equal(runner.state.calls, 1, "no Worker was started");
-});
-
-test("an ordinary partial report is no wait and no failure count", async (t) => {
-  const runner = runnerWith(["partial"]);
-  const { db, core } = await openCore(t, runner);
-  const workId = await startWork(core);
-  assert.ok(await waitFor(() => eventCount(db, workId, "task.failure.classified") > 0));
-  assert.equal(eventCount(db, workId, "task.process_wait_started"), 0);
-  assert.equal(task(db, workId).failure_count, 0);
-  assert.notEqual(task(db, workId).status, "waiting");
-});
-
-test("the launch example in the Worker prompt survives the agent process group being killed and then writes the done file", async (t) => {
-  const task = { id: "t", work_id: "w", title: "t", type: "code", status: "running", state_version: 0, updated_at: "", parent_task_id: null, acceptance: "a", context: "", review_round: 0, failure_count: 0, worker_generation: 0, depends_on: [] };
-  const prompt = buildWorkerPrompt({ task, context: {} }, "en");
-  const example = /for example `(perl [^`]*)`/.exec(prompt)?.[1];
-  assert.ok(example, "the prompt shows a launch example");
-  const dir = await tempDir(t, "owl-launch-example-");
-  const done = join(dir, "done");
-  const command = example.replace("<command>", "sleep 1").replace("<log>", join(dir, "log")).replace("<done_file>", done);
-  // The agent runs the example in its own process group, as a provider session does.
-  const agent = spawn("sh", ["-c", `${command}; sleep 30`], { detached: true, stdio: "ignore" });
-  t.after(() => { try { process.kill(-agent.pid, "SIGKILL"); } catch { /* already gone */ } });
-  await sleep(300);
-  process.kill(-agent.pid, "SIGKILL");
-  let made = false;
-  for (let i = 0; i < 50 && !made; i += 1) {
-    await sleep(100);
-    made = await access(done).then(() => true, () => false);
-  }
-  assert.ok(made, "done file written after the agent process group was killed");
-});

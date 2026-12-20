@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 
@@ -266,30 +266,6 @@ test("archive, unarchive, and DELETE reject cross-origin requests from an authen
   assert.equal((await detail.json()).data.archived_at, archivedAt);
 });
 
-test("archive idempotency replays the same response and rejects a changed body", async (t) => {
-  const api = await setup(t);
-  if (!api) return;
-  const workId = await createWork(api.core, api.db, "API idempotency", "completed");
-  const key = `archive-idempotency:${workId}`;
-  const firstCommand = commandBody(key);
-  const first = await api.request(`/works/${workId}/archive`, { method: "POST", body: firstCommand });
-  assert.equal(first.status, 200);
-  const firstBody = await first.json();
-
-  const replay = await api.request(`/works/${workId}/archive`, {
-    method: "POST",
-    body: { ...firstCommand, request_id: `replay-${randomUUID()}` },
-  });
-  assert.equal(replay.status, 200);
-  assert.deepEqual(await replay.json(), firstBody);
-
-  const conflict = await api.request(`/works/${workId}/archive`, {
-    method: "POST",
-    body: { ...firstCommand, expected_version: firstCommand.expected_version + 1 },
-  });
-  await assertApiError(conflict, 409, "idempotency_conflict");
-});
-
 async function projectWork(api, name, state) {
   const projectRoot = join(api.root, `project-${name}`);
   await mkdir(projectRoot, { recursive: true });
@@ -319,32 +295,33 @@ const failedCleanup = {
   details: { path: "/work/dir/task", stage: "work_directory_remove" },
 };
 
-test("DELETE with a failed workspace cleanup answers worktree_cleanup_failed with the cause and path, and keeps the Work", async (t) => {
-  const api = await setup(t);
-  if (!api) return;
-  const workId = await projectWork(api, "api-delete-failure", "completed");
-  api.core.gitGateway().deleteWorkWorkspaces = async () => failedCleanup;
-  await archive(api.request, workId, `archive-cleanup:${workId}`);
+test("a failed workspace cleanup answers worktree_cleanup_failed on DELETE (keeping the Work) and still cancels on cancel, reporting the cleanup result", async (t) => {
+  {
+    const api = await setup(t);
+    if (!api) return;
+    const workId = await projectWork(api, "api-delete-failure", "completed");
+    api.core.gitGateway().deleteWorkWorkspaces = async () => failedCleanup;
+    await archive(api.request, workId, `archive-cleanup:${workId}`);
 
-  const response = await deleteWork(api.request, workId, `delete-cleanup:${workId}`);
-  const body = await assertApiError(response, 503, "worktree_cleanup_failed");
-  // The message is the Owner-language text of the code; the path and stage stay in details.
-  assert.equal(body.error.details.path, "/work/dir/task");
-  assert.equal(body.error.details.stage, "work_directory_remove");
-  assert.ok(api.db.get("SELECT id FROM works WHERE id = ?", workId));
-});
+    const response = await deleteWork(api.request, workId, `delete-cleanup:${workId}`);
+    const body = await assertApiError(response, 503, "worktree_cleanup_failed");
+    // The message is the Owner-language text of the code; the path and stage stay in details.
+    assert.equal(body.error.details.path, "/work/dir/task");
+    assert.equal(body.error.details.stage, "work_directory_remove");
+    assert.ok(api.db.get("SELECT id FROM works WHERE id = ?", workId));
+  }
+  {
+    const api = await setup(t);
+    if (!api) return;
+    const workId = await projectWork(api, "api-cancel-failure", "running");
+    api.core.gitGateway().deleteWorkWorkspaces = async () => failedCleanup;
 
-test("cancel with a failed workspace cleanup still cancels and answers the cleanup result", async (t) => {
-  const api = await setup(t);
-  if (!api) return;
-  const workId = await projectWork(api, "api-cancel-failure", "running");
-  api.core.gitGateway().deleteWorkWorkspaces = async () => failedCleanup;
+    const response = await api.request(`/works/${workId}/cancel`, { method: "POST", body: commandBody(`cancel-cleanup:${workId}`, 1, { reason: "stop", force: false }) });
 
-  const response = await api.request(`/works/${workId}/cancel`, { method: "POST", body: commandBody(`cancel-cleanup:${workId}`, 1, { reason: "stop", force: false }) });
-
-  assert.equal(response.status, 200);
-  const body = await response.json();
-  assert.equal(body.data.state, "cancelled");
-  assert.deepEqual(body.data.worktree_cleanup, failedCleanup);
-  assert.equal(api.db.get("SELECT state FROM works WHERE id = ?", workId).state, "cancelled");
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.equal(body.data.state, "cancelled");
+    assert.deepEqual(body.data.worktree_cleanup, failedCleanup);
+    assert.equal(api.db.get("SELECT state FROM works WHERE id = ?", workId).state, "cancelled");
+  }
 });

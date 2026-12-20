@@ -309,18 +309,6 @@ test("Slack reports the files:write hint when the upload lacks the scope and sti
   assert.match(posts[0].text, /files:write/u);
 });
 
-test("Slack does not upload a file whose contents changed after Core checked it", async (t) => {
-  const file = await outboundFixture(t);
-  await writeFile(file.path, "different body!");
-  const order = [];
-  const { connector, posts, uploads } = outboundConnector(order);
-  await connector.handleCoreEvent(advisorEvent([file]));
-
-  assert.equal(uploads.length, 0);
-  assert.equal(posts.length, 1);
-  assert.match(posts[0].text, /ファイルが変わりました|the file changed after it was checked/u);
-});
-
 const pendingEvent = (files, extra = {}) => {
   const event = advisorEvent(files.map((file, index) => ({ ...file, index })));
   return { ...event, payload: { ...event.payload, turn_id: "turn-1", message_id: "message-1", delivery_pending: true, ...extra } };

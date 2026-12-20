@@ -1666,6 +1666,14 @@ export async function getProviderModels(): Promise<Record<string, string[]>> {
   return res.data;
 }
 
+export async function refreshProviderModels(): Promise<{ models: Record<string, string[]>; failed_providers: string[] }> {
+  const res = await requestJson<{ data: { models: Record<string, string[]>; failed_providers: string[] } }>(
+    '/settings/provider-models/refresh',
+    { method: 'POST' },
+  );
+  return res.data;
+}
+
 export async function getProviderPauses(): Promise<ProviderPauseView[]> {
   const res = await requestJson<{ request_id: string; data: { pauses: ProviderPauseView[] } }>('/providers/pauses');
   return res.data.pauses;

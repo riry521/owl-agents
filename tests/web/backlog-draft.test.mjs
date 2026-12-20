@@ -97,21 +97,18 @@ test('backlogWorkDraft uses localized summary labels and omits blank reason and 
   ].join('\n'));
 });
 
-test('backlogWorkDraft makes one and many item titles and truncates a long first problem line to 80 characters', () => {
+test('backlogWorkDraft makes one and many item titles, truncates a long first problem line to 80 characters and caps the title at 500', () => {
   const longProblem = `${'x'.repeat(90)}\nsecond line`;
   const one = backlogWorkDraft([item({ problem: longProblem })], 'en', t);
   const many = backlogWorkDraft([item(), item({ id: 'other' })], 'en', t);
 
   assert.equal(one.title, `Address review finding: ${'x'.repeat(79)}…`);
   assert.equal(many.title, 'Address 2 minor review findings');
+  const capped = backlogWorkDraft([item()], 'en', (key) => key === 'backlog.issue.defaultTitleOne' ? 'x'.repeat(700) : t(key));
+  assert.equal(capped.title.length, 500);
 });
 
-test('backlogWorkDraft caps the title at 500 characters', () => {
-  const draft = backlogWorkDraft([item()], 'en', (key) => key === 'backlog.issue.defaultTitleOne' ? 'x'.repeat(700) : t(key));
-  assert.equal(draft.title.length, 500);
-});
-
-test('backlogWorkDraft keeps the summary under 20,000 characters and marks omitted trailing findings', () => {
+test('backlogWorkDraft keeps the summary within 20,000 characters and marks omitted findings', () => {
   const findings = [1, 2, 3].map((number) => item({
     id: `item-${number}`,
     file: `src/file-${number}.ts`,
@@ -125,31 +122,10 @@ test('backlogWorkDraft keeps the summary under 20,000 characters and marks omitt
   assert.ok(draft.summary.includes('1. src/file-1.ts:42 — '));
   assert.ok(draft.summary.includes('…\n\nAcceptance:'));
   assert.ok(!draft.summary.includes('2. src/file-2.ts'));
-});
 
-test('backlogWorkDraft keeps a single over-long finding within 20,000 characters including the omission mark', () => {
-  const draft = backlogWorkDraft([item({ problem: 'p'.repeat(30_000), reason: '', suggestion: '' })], 'en', t);
-
-  assert.equal(draft.summary.length, 20_000);
-  assert.ok(draft.summary.includes('…\n\nAcceptance:'));
-});
-
-test('ja and en expose the same backlog translation keys', () => {
-  const ja = JSON.parse(readFileSync(join(repoRoot, 'apps/web/lib/i18n/ja.json'), 'utf8'));
-  const en = JSON.parse(readFileSync(join(repoRoot, 'apps/web/lib/i18n/en.json'), 'utf8'));
-  const flatten = (value, prefix = '') => Object.entries(value).flatMap(([key, child]) => {
-    const fullKey = prefix ? `${prefix}.${key}` : key;
-    return child && typeof child === 'object' && !Array.isArray(child)
-      ? flatten(child, fullKey)
-      : [fullKey];
-  });
-  const backlogKeys = (messages) => [
-    'nav.backlog',
-    ...flatten(messages.backlog, 'backlog'),
-  ].sort();
-
-  assert.deepEqual(backlogKeys(ja), backlogKeys(en));
-  assert.ok(backlogKeys(ja).length > 1);
+  const single = backlogWorkDraft([item({ problem: 'p'.repeat(30_000), reason: '', suggestion: '' })], 'en', t);
+  assert.equal(single.summary.length, 20_000, 'a single over-long finding fits including the omission mark');
+  assert.ok(single.summary.includes('…\n\nAcceptance:'));
 });
 
 test('backlog API client uses the v1 paths, command envelope, and trimmed issue-work text', async () => {
@@ -471,14 +447,11 @@ test('backlogStatusBadge maps the four statuses and showsLinkedWork needs a link
   assert.equal(showsLinkedWork({ status: 'dismissed', issued_work_id: 'w' }), false);
 });
 
-test('backlog.status.done says "Done" and never "Issued"', () => {
-  assert.equal(messages.ja.backlog.status.done, '対応済み');
-  assert.equal(messages.en.backlog.status.done, 'Done');
-});
-
 test('ja and en define the same backlog keys including in_progress and link', () => {
   const flatten = (node, prefix = '') => Object.entries(node).flatMap(([key, value]) => (typeof value === 'object' ? flatten(value, `${prefix}${key}.`) : [`${prefix}${key}`]));
   assert.deepEqual(flatten(messages.ja.backlog).sort(), flatten(messages.en.backlog).sort());
+  assert.equal(typeof messages.ja.nav.backlog, 'string');
+  assert.equal(typeof messages.en.nav.backlog, 'string');
   for (const locale of ['ja', 'en']) {
     assert.ok(messages[locale].backlog.status.in_progress);
     assert.ok(messages[locale].backlog.link.submit);

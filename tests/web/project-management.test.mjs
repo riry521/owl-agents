@@ -41,26 +41,22 @@ function impact(overrides = {}) {
   };
 }
 
-test('buildProjectUpdateInput returns null when nothing changed', () => {
+test('buildProjectUpdateInput returns null when nothing changed, trims and includes only changed fields, and rejects empty required fields', () => {
   assert.equal(buildProjectUpdateInput(project(), { name: ' Project ', path: '/projects/project' }), null);
-});
-
-test('isProjectAutoPushEnabled displays only boolean true as on', () => {
-  assert.equal(isProjectAutoPushEnabled(project({ auto_push: true })), true);
-  assert.equal(isProjectAutoPushEnabled(project({ auto_push: false })), false);
-  assert.equal(isProjectAutoPushEnabled(project()), false);
-});
-
-test('buildProjectUpdateInput trims and includes only changed fields', () => {
   assert.deepEqual(buildProjectUpdateInput(project(), { name: '  New name  ', path: '/projects/project' }), { name: 'New name' });
   assert.deepEqual(buildProjectUpdateInput(project(), { name: 'Project', path: '/projects/other' }), { canonical_path: '/projects/other' });
   assert.deepEqual(buildProjectUpdateInput(project(), { name: ' New name ', path: '/projects/other' }), {
     name: 'New name',
     canonical_path: '/projects/other',
   });
+  assert.deepEqual(buildProjectUpdateInput(project(), { name: '  ', path: '/projects/project' }), { error: 'nameRequired' });
+  assert.deepEqual(buildProjectUpdateInput(project(), { name: 'Project', path: '  ' }), { error: 'pathRequired' });
 });
 
-test('buildProjectUpdateInput includes a boolean auto_push only when the toggle changes', () => {
+test('buildProjectUpdateInput includes a boolean auto_push only when the toggle changes, and isProjectAutoPushEnabled displays only boolean true as on', () => {
+  assert.equal(isProjectAutoPushEnabled(project({ auto_push: true })), true);
+  assert.equal(isProjectAutoPushEnabled(project({ auto_push: false })), false);
+  assert.equal(isProjectAutoPushEnabled(project()), false);
   assert.deepEqual(buildProjectUpdateInput(project({ auto_push: false }), {
     name: 'Project',
     path: '/projects/project',
@@ -86,11 +82,6 @@ test('buildProjectUpdateInput sends commit_language as ja, en or null only when 
   assert.equal(buildProjectUpdateInput(project({ commit_language: 'en' }), { ...base, commitLanguage: 'en' }), null);
   assert.equal(projectEditForm(project({ commit_language: 'en' })).commitLanguage, 'en');
   assert.equal(projectEditForm(project()).commitLanguage, null);
-});
-
-test('buildProjectUpdateInput rejects empty required fields', () => {
-  assert.deepEqual(buildProjectUpdateInput(project(), { name: '  ', path: '/projects/project' }), { error: 'nameRequired' });
-  assert.deepEqual(buildProjectUpdateInput(project(), { name: 'Project', path: '  ' }), { error: 'pathRequired' });
 });
 
 test('parseCommandLine splits words and quotes without shell expansion', () => {
@@ -171,16 +162,13 @@ test('postMergeCommandPlaceholder shows the default only while unset', () => {
   assert.deepEqual(postMergeCommandPlaceholder(project({})), { kind: 'none' });
 });
 
-test('deletionDialogModel distinguishes empty and with-Works projects', () => {
+test('deletionDialogModel distinguishes empty, with-Works and blocked projects', () => {
   assert.deepEqual(deletionDialogModel(impact()), { variant: 'empty' });
   assert.deepEqual(deletionDialogModel(impact({ work_count: 4, backlog_item_count: 2 })), {
     variant: 'withWorks',
     workCount: 4,
     backlogCount: 2,
   });
-});
-
-test('deletionDialogModel describes blockers and hidden running Works', () => {
   const runningWorks = [{ id: 'work-1', display_number: 1, title: 'Blocked', state: 'running' }];
   assert.deepEqual(deletionDialogModel(impact({
     running_work_count: 3,
@@ -623,14 +611,6 @@ test('test_run_status.reason の識別子はすべて ja/en の辞書に説明�
   }
 });
 
-test('investigateNoticeKey は 202 を受け付け表示に、409 test_setup_unavailable を reason ごとの表示にする', () => {
-  assert.equal(investigateNoticeKey(null), 'projects.testSetupInvestigateAccepted');
-  for (const reason of ['explicit_test_run', 'runner_unavailable', 'provider_paused']) {
-    assert.equal(investigateNoticeKey({ code: 'test_setup_unavailable', details: { reason } }), `projects.testSetupInvestigateUnavailable_${reason}`);
-  }
-  assert.equal(investigateNoticeKey({ code: 'project_not_found' }), 'projects.errorNotFound');
-});
-
 const detailedSetup = (overrides = {}) => ({
   status: 'ready', command: ['pytest'], setup_commands: [['uv', 'sync-marker']], prepare_command: null, cwd: 'cwd-marker',
   executables: {}, sources: ['sources-marker.md'], confirmed_at: null,
@@ -640,7 +620,12 @@ const detailedSetup = (overrides = {}) => ({
 });
 const testRunStatus = { enabled: true, reason: null, command: ['run-marker'], source: 'setup' };
 
-test('investigateOutcome はサーバーの調査状態から、調査中・完了・失敗（記録なしの終了を含む）を決める', () => {
+test('investigateNoticeKey は 202 を受け付け表示に、409 test_setup_unavailable を reason ごとの表示にし、investigateOutcome はサーバーの調査状態から、調査中・完了・失敗（記録なしの終了を含む）を決める', () => {
+  assert.equal(investigateNoticeKey(null), 'projects.testSetupInvestigateAccepted');
+  for (const reason of ['explicit_test_run', 'runner_unavailable', 'provider_paused']) {
+    assert.equal(investigateNoticeKey({ code: 'test_setup_unavailable', details: { reason } }), `projects.testSetupInvestigateUnavailable_${reason}`);
+  }
+  assert.equal(investigateNoticeKey({ code: 'project_not_found' }), 'projects.errorNotFound');
   assert.deepEqual(investigateOutcome({ running: true, outcome: null }), { state: 'pending' });
   assert.deepEqual(investigateOutcome({ running: false, outcome: { saved: true, status: 'ready', reason: null } }), { state: 'done' });
   assert.deepEqual(investigateOutcome({ running: false, outcome: { saved: true, status: 'unresolved', reason: null } }), { state: 'failed', reason: 'unresolved' });

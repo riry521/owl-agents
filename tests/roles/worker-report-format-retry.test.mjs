@@ -76,7 +76,7 @@ function limited(limit) {
   return { ...request, context: { ...request.context, report_resubmit_limit: limit } };
 }
 
-const planCriterion = { id: "AC1", text: "Done.", check: "node --test tests/a.test.mjs", serves: "the request", if_omitted: "not met", check_weight: "light", kind: "work_check", weight_reason: "" };
+const planCriterion = { id: "AC1", text: "Done.", check: "node --test tests/a.test.mjs", serves: "the request", if_omitted: "not met", check_weight: "light", kind: "work_check", weight_reason: "", outside_state: "" };
 const planTask = { id: "T1", title: "A", type: "code", acceptance_criteria: [planCriterion], necessity: { serves: "the request", if_omitted: "not met" }, depends_on: [], required_sections: [], required_tests: [], wait_for: null, base_sync_only: null, replaces: [], context: "", notes: "", review: null };
 
 function okResponse(request) {

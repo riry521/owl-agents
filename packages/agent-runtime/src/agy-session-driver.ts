@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { AGY_EXECUTABLE_ENV, AGY_TOOL_NAMES, appendCapped, externalJsonBlock, reapProcessGroup, signalProcessGroup } from "@owl/shared";
+import { AGY_EXECUTABLE_ENV, AGY_TOOL_NAMES, appendCapped, createRunSandbox, externalJsonBlock, reapProcessGroup, signalProcessGroup } from "@owl/shared";
 import { isRecord } from "@owl/shared/small-helpers";
 import { AgyLaunch, type AgyProcessOutcome } from "./agy-execute";
 import { agyFailureDetail, agyTokenUsage, unwrapAgyResult, type AgyConversationTotals } from "./agy-result";
@@ -120,10 +120,12 @@ export class AgySessionDriver implements ProviderSession {
   }
 
   private startTurn(turnId: string, launch: AgyLaunch): RunningTurn {
+    const sandbox = createRunSandbox(launch.env);
     let child: ChildProcess;
     try {
-      child = spawn(launch.argv[0]!, launch.argv.slice(1), { cwd: launch.cwd, env: launch.env, shell: false, stdio: ["pipe", "pipe", "pipe"], detached: true }) as ChildProcess;
+      child = spawn(launch.argv[0]!, launch.argv.slice(1), { cwd: launch.cwd, env: sandbox.env, shell: false, stdio: ["pipe", "pipe", "pipe"], detached: true }) as ChildProcess;
     } catch (cause) {
+      void sandbox.reap(undefined);
       throw providerFailed("spawn_call_failed", cause);
     }
     const running: RunningTurn = { id: turnId, launch, child, interrupted: false, done: Promise.resolve() };
@@ -174,7 +176,7 @@ export class AgySessionDriver implements ProviderSession {
     child.stderr!.on("data", (chunk: Buffer) => { stderr = appendCapped(stderr, chunk, STDERR_TAIL_BYTES); });
     child.on("error", (cause) => { failure ??= providerFailed("child_process_error", cause); });
     // A process agy left behind would keep the pipes, and so the turn, open.
-    child.once("exit", () => { void reapProcessGroup(child.pid, { graceMs: this.deps.reapGraceMs }); });
+    child.once("exit", () => { void sandbox.reap(child.pid, { graceMs: this.deps.reapGraceMs }); });
     running.done = new Promise<void>((resolve) => {
       child.once("close", (code, signal) => {
         if (pending.trim() && !failure) onLine(pending);

@@ -823,38 +823,7 @@ test("Slack Advisor responses are posted as regular channel messages on a fresh 
   assert.equal(Object.hasOwn(posts[1], "thread_ts"), false);
 });
 
-test("Discord Advisor responses are posted as regular channel messages", async () => {
-  const connector = new FullDiscordConnector({
-    botToken: "discord-native-message-test",
-    conversationChannelId: "D-CONVERSATION",
-    notificationChannelId: "D-NOTIFICATION",
-    coreApiBase: "http://127.0.0.1:1/api/v1",
-    accountId: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
-  });
-  const sent = [];
-  connector.client.channels.fetch = async (channelId) => ({
-    id: channelId,
-    isTextBased: () => true,
-    send: async (message) => sent.push(message),
-  });
-  await connector.handleCoreEvent({
-    kind: "event",
-    event_id: createUlid(),
-    sequence: 1,
-    cursor: "1",
-    type: "advisor.responded",
-    schema_version: "1.0.0",
-    payload: {
-      conversation_id: "discord:D-CONVERSATION",
-      message_id: createUlid(),
-      reply: "返信を受け取りました。",
-      origin: { channel: "discord", channel_id: "D-CONVERSATION", ref: "source-message-id" },
-    },
-  });
-  assert.deepEqual(sent, [{ content: "返信を受け取りました。", allowedMentions: { parse: [] } }]);
-});
-
-test("Discord Advisor responses render suggested_actions, matching Slack", async () => {
+test("Discord Advisor responses are posted as regular channel messages and render suggested_actions, matching Slack", async () => {
   const connector = new FullDiscordConnector({
     botToken: "discord-suggested-actions-test",
     conversationChannelId: "D-CONVERSATION",
@@ -887,6 +856,24 @@ test("Discord Advisor responses render suggested_actions, matching Slack", async
     content: "返信を受け取りました。\n\n次のアクション案:\n• work: この変更をWorkに登録する",
     allowedMentions: { parse: [] },
   }]);
+
+  // Without suggested_actions the reply is posted as plain text.
+  sent.length = 0;
+  await connector.handleCoreEvent({
+    kind: "event",
+    event_id: createUlid(),
+    sequence: 2,
+    cursor: "2",
+    type: "advisor.responded",
+    schema_version: "1.0.0",
+    payload: {
+      conversation_id: "discord:D-CONVERSATION",
+      message_id: createUlid(),
+      reply: "返信を受け取りました。",
+      origin: { channel: "discord", channel_id: "D-CONVERSATION", ref: "source-message-id" },
+    },
+  });
+  assert.deepEqual(sent, [{ content: "返信を受け取りました。", allowedMentions: { parse: [] } }]);
 });
 
 test("integration channel lists reach every configured conversation and notification channel", async (t) => {

@@ -95,7 +95,7 @@ test("Claude roles use bypassPermissions with the PreToolUse policy hook on ever
   }
 });
 
-test("Claude settings use CLAUDE_CONFIG_DIR from the child environment for the exclude path", async (t) => {
+test("Claude settings take the exclude path from the child environment, not the parent process", async (t) => {
   const previousConfigDir = process.env.CLAUDE_CONFIG_DIR;
   process.env.CLAUDE_CONFIG_DIR = path.join(os.tmpdir(), "owl-process-claude-config");
   try {
@@ -110,27 +110,13 @@ test("Claude settings use CLAUDE_CONFIG_DIR from the child environment for the e
       assert.deepEqual(settings.claudeMdExcludes, [path.join(configDir, "CLAUDE.md")]);
       assert.ok(settings.hooks.PreToolUse);
       assert.equal(args.filter((arg) => arg === "--settings").length, 1);
-    });
-  } finally {
-    if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
-    else process.env.CLAUDE_CONFIG_DIR = previousConfigDir;
-  }
-});
 
-test("Claude excludes the instruction file from the child environment, not the parent process", async (t) => {
-  const previousConfigDir = process.env.CLAUDE_CONFIG_DIR;
-  process.env.CLAUDE_CONFIG_DIR = path.join(os.tmpdir(), "owl-parent-claude-config");
-  try {
-    await withPermissionHook(t, (root) => {
       const childHome = path.join(root, "agent-home");
-      const args = buildAgentPermissionArgs("advisor", "claude", {
-        owlRoot: root,
-        env: { HOME: childHome },
-      });
-      const settings = JSON.parse(args[args.indexOf("--settings") + 1]);
-
-      assert.deepEqual(settings.claudeMdExcludes, [path.join(childHome, ".claude", "CLAUDE.md")]);
-      assert.ok(settings.hooks.PreToolUse);
+      const homeArgs = buildAgentPermissionArgs("advisor", "claude", { owlRoot: root, env: { HOME: childHome } });
+      const homeSettings = JSON.parse(homeArgs[homeArgs.indexOf("--settings") + 1]);
+      assert.deepEqual(homeSettings.claudeMdExcludes, [path.join(childHome, ".claude", "CLAUDE.md")], "the parent's CLAUDE_CONFIG_DIR is not used");
+      assert.ok(homeSettings.hooks.PreToolUse);
+      assert.deepEqual(agentUserInstructionEnv("claude", { CLAUDE_CONFIG_DIR: "/tmp/claude" }), {});
     });
   } finally {
     if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
@@ -171,14 +157,6 @@ test("Codex resume permissions set full access through config", async (t) => {
     assert.ok(args.includes("features.hooks=true"));
     assert.ok(args.includes("features.memories=false"));
     assert.ok(args.some((arg) => arg.includes("hooks.PreToolUse=[{matcher=\"*\",")));
-  });
-});
-
-test("Curator uses the shared PreToolUse permission hook role", async (t) => {
-  await withPermissionHook(t, (root) => {
-    for (const adapter of ["claude", "codex"]) {
-      assert.doesNotThrow(() => buildAgentPermissionArgs("curator", adapter, { owlRoot: root }));
-    }
   });
 });
 
@@ -334,11 +312,7 @@ test("Codex overlays reject an existing directory with broad permissions", async
   });
 });
 
-test("Claude instruction environment does not override the child environment", () => {
-  assert.deepEqual(agentUserInstructionEnv("claude", { CLAUDE_CONFIG_DIR: "/tmp/claude" }), {});
-});
-
-test("Claude Work roles install the optional Web research PostToolUse hook", async (t) => {
+test("Claude Work roles install the optional Web research PostToolUse hook, and the Curator does not", async (t) => {
   await withResearchHook(t, (root, researchHook) => {
     for (const role of ["advisor", "manager", "designer", "worker", "reviewer"]) {
       const args = buildAgentPermissionArgs(role, "claude", { owlRoot: root });
@@ -348,16 +322,8 @@ test("Claude Work roles install the optional Web research PostToolUse hook", asy
       assert.equal(settings.hooks.PostToolUse[0].hooks[0].timeout, 10, role);
       assert.deepEqual(settings.claudeMdExcludes, [path.join(os.homedir(), ".claude", "CLAUDE.md")], role);
     }
-  });
-});
-
-test("Curator Claude sessions do not install the research hook", async (t) => {
-  await withResearchHook(t, (root) => {
-    for (const role of ["curator"]) {
-      const args = buildAgentPermissionArgs(role, "claude", { owlRoot: root });
-      const settings = JSON.parse(args[3]);
-      assert.equal(settings.hooks.PostToolUse, undefined, role);
-    }
+    const curator = JSON.parse(buildAgentPermissionArgs("curator", "claude", { owlRoot: root })[3]);
+    assert.equal(curator.hooks.PostToolUse, undefined, "curator");
   });
 });
 
@@ -385,7 +351,7 @@ test("missing research hook fails open for Claude Work roles", async (t) => {
   });
 });
 
-test("superpowers isolation: a missing plugin registry launches without it, any other failure throws", async (t) => {
+test("superpowers isolation: a missing plugin registry launches without it, an unreadable registry or settings.json throws", async (t) => {
   const config = await tempDir(t, "owl-claude-config-");
   const root = await withPermissionHook(t, async (r) => r);
   const args = () => buildAgentPermissionArgs("worker", "claude", { owlRoot: root, env: { CLAUDE_CONFIG_DIR: config } });
@@ -396,18 +362,9 @@ test("superpowers isolation: a missing plugin registry launches without it, any 
   console.error = () => {};
   t.after(() => { console.error = originalError; });
   assert.throws(args, (error) => /superpowers isolation setup failed: .+/.test(error.message));
-});
-
-test("superpowers isolation: an unreadable settings.json fails the launch", async (t) => {
-  const config = await tempDir(t, "owl-claude-config-");
-  const root = await withPermissionHook(t, async (r) => r);
-  await mkdir(path.join(config, "plugins"), { recursive: true });
   await writeFile(path.join(config, "plugins", "installed_plugins.json"), '{"plugins":{}}', "utf8");
   await writeFile(path.join(config, "settings.json"), "{broken", "utf8");
-  const originalError = console.error;
-  console.error = () => {};
-  t.after(() => { console.error = originalError; });
-  assert.throws(() => buildAgentPermissionArgs("worker", "claude", { owlRoot: root, env: { CLAUDE_CONFIG_DIR: config } }), /superpowers isolation setup failed/);
+  assert.throws(args, /superpowers isolation setup failed/);
 });
 
 test("only a relay-watched Claude child gets the relay hook and PreCompact, in its single --settings", async (t) => {

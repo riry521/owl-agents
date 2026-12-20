@@ -4,7 +4,8 @@ import { test } from "node:test";
 import { EMPTY_ADVISOR_REPLY_NOTICE, parseAdvisorTurnReply } from "../../packages/core/dist/advisor-runtime.js";
 import { parseAdvisorCallApiPayload } from "../../packages/shared/dist/index.js";
 
-test("a non-Slack Advisor reply that the strict parser rejects is kept instead of failing the turn", () => {
+test("a non-Slack reply is kept when the strict parser rejects it and yields owl-actions when well-formed", () => {
+{ // a non-Slack Advisor reply that the strict parser rejects is kept instead of failing the turn
   for (const channel of ["web", "terminal", "discord"]) {
     // Starts with "{" but is not the legacy envelope.
     const braces = "{curly} braces start this plain answer.";
@@ -16,13 +17,14 @@ test("a non-Slack Advisor reply that the strict parser rejects is kept instead o
     assert.equal(parsedEnvelope.reply.includes("Done."), true);
     assert.deepEqual(parsedEnvelope.suggested_actions, []);
   }
-});
+}
 
-test("a well-formed non-Slack reply still yields its owl-actions", () => {
+{ // a well-formed non-Slack reply still yields its owl-actions
   const raw = "Creating it now.\n```owl-actions\n[{\"type\":\"create_work\",\"description\":\"Archive\"}]\n```\n";
   const parsed = parseAdvisorTurnReply("web", raw);
   assert.equal(parsed.reply, "Creating it now.");
   assert.deepEqual(parsed.suggested_actions, [{ type: "create_work", description: "Archive" }]);
+}
 });
 
 test("an empty Advisor reply is surfaced as a visible notice on every channel", () => {

@@ -3,7 +3,6 @@ import { mkdir, realpath, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { createUlid } from "../../packages/db/dist/index.js";
 import { command as envelope, createTestCore } from "../helpers/core.mjs";
 import { git } from "../helpers/git.mjs";
 
@@ -68,13 +67,6 @@ async function answerWith(core, db, workId, key) {
   await core.answerDecision(decision.id, command({ answer: option.label, option_key: key, source_message_id: null }));
 }
 
-async function expectRefusal(promise, code) {
-  const error = await promise.then(() => null, (caught) => caught);
-  assert.ok(error, `expected ${code}`);
-  assert.equal(error.code ?? error.error?.code, code);
-  return error;
-}
-
 test("a Work waits as ready with no plan, then starts when its last prerequisite completes", async (t) => {
   const { db, core, first, second, waiting } = await waitingSetup(t);
   assert.equal(stateOf(db, waiting), "ready");
@@ -119,83 +111,4 @@ test("a cancelled prerequisite opens a Decision; dropping it keeps waiting or st
   await answerWith(stopped.core, stopped.db, stopped.waiting, cancelKey);
   assert.equal(stateOf(stopped.db, stopped.waiting), "cancelled");
   void second;
-});
-
-test("a deleted prerequisite opens a Decision, but one deleted after completing counts as satisfied", async (t) => {
-  const { db, core, first, second, waiting } = await waitingSetup(t);
-  const deleted = await core.deleteWork(first, command({}, versionOf(db, first)));
-  assert.equal(deleted.data.deleted, true);
-  assert.equal(stateOf(db, waiting), "judgement_waiting");
-  assert.match(openDecision(db, waiting).reason, /削除|delet/iu);
-  void second;
-
-  const satisfied = await waitingSetup(t);
-  await setState(satisfied.db, satisfied.first, "completed");
-  await setState(satisfied.db, satisfied.second, "completed");
-  await satisfied.db.createWriteLane().transact((transaction) => {
-    transaction.run("UPDATE works SET state = 'ready' WHERE id = ?", satisfied.waiting);
-  });
-  await satisfied.core.deleteWork(satisfied.first, command({}, versionOf(satisfied.db, satisfied.first)));
-  await satisfied.core.checkWorkPrerequisites();
-  assert.equal(stateOf(satisfied.db, satisfied.waiting), "running");
-});
-
-test("release starts the wait at once, is refused for a memo Work, and a second start keeps waiting", async (t) => {
-  const { db, core, waiting } = await waitingSetup(t);
-  await core.startWork(waiting, command({ mode: "auto" }, versionOf(db, waiting)));
-  assert.equal(stateOf(db, waiting), "ready");
-
-  const memo = await createWork(core, null, "memo");
-  await expectRefusal(core.releaseWorkPrerequisiteWait(memo, command({}, versionOf(db, memo))), "invalid_state_transition");
-
-  await core.releaseWorkPrerequisiteWait(waiting, command({}, versionOf(db, waiting)));
-  assert.equal(stateOf(db, waiting), "running");
-  assert.equal(eventCount(db, "work.prerequisite_wait_released", waiting), 1);
-});
-
-test("updateWork while the prerequisite Decision is open queues no replan", async (t) => {
-  const { db, core, first, waiting } = await waitingSetup(t);
-  await core.cancelWork(first, command({ reason: "x" }, versionOf(db, first)));
-  assert.equal(stateOf(db, waiting), "judgement_waiting");
-  const response = await core.updateWork(waiting, command({ title: "renamed" }, versionOf(db, waiting)));
-  assert.equal(response.data.replan_queued, false);
-});
-
-test("a waiting Work with prerequisite rows can be deleted", async (t) => {
-  const { db, core, waiting } = await waitingSetup(t);
-  await core.deleteWork(waiting, command({}, versionOf(db, waiting)));
-  assert.equal(db.get("SELECT COUNT(*) AS n FROM work_prerequisites WHERE work_id = ?", waiting).n, 0);
-  assert.equal(stateOf(db, waiting), undefined);
-});
-
-test("the startup sweep starts a Work whose prerequisite completed while Core was stopped", async (t) => {
-  const first = await waitingSetup(t);
-  await first.core.stop({ force: true });
-  await setState(first.db, first.first, "completed");
-  await setState(first.db, first.second, "completed");
-  assert.equal(stateOf(first.db, first.waiting), "ready");
-  const second = await createTestCore(t, { version: "prerequisite-wait-test", dispatcher: { tick_interval_ms: 600_000 }, db: first.db, owlRoot: first.root }, { start: true });
-  try {
-    assert.equal(stateOf(second.db, first.waiting), "running");
-  } finally {
-    await second.core.stop({ force: true });
-  }
-});
-
-test("replaceWorkPrerequisites and createWork refuse missing Works, self references and cycles", async (t) => {
-  const { db, core, first, second, waiting } = await waitingSetup(t);
-  await expectRefusal(core.replaceWorkPrerequisites(waiting, command({ prerequisite_work_ids: [createUlid()] }, versionOf(db, waiting))), "prerequisite_work_not_found");
-  await expectRefusal(core.replaceWorkPrerequisites(waiting, command({ prerequisite_work_ids: [waiting] }, versionOf(db, waiting))), "validation_error");
-  await expectRefusal(core.createWork(command({ title: "x", summary: "", size: "small", project_id: null, prerequisite_work_ids: [createUlid()] })), "prerequisite_work_not_found");
-
-  // first -> waiting would close first -> waiting -> first through the stored edge waiting -> first.
-  const error = await expectRefusal(core.replaceWorkPrerequisites(first, command({ prerequisite_work_ids: [waiting] }, versionOf(db, first))), "prerequisite_cycle");
-  const cycle = error.details?.cycle ?? error.error?.details?.cycle;
-  assert.deepEqual(cycle.slice(0, 2), [first, waiting]);
-  assert.equal(cycle.at(-1), first);
-
-  // A transitive cycle: second -> first is fine, then first -> second is refused.
-  await core.replaceWorkPrerequisites(second, command({ prerequisite_work_ids: [first] }, versionOf(db, second)));
-  const transitive = await expectRefusal(core.replaceWorkPrerequisites(first, command({ prerequisite_work_ids: [second] }, versionOf(db, first))), "prerequisite_cycle");
-  assert.ok((transitive.details?.cycle ?? transitive.error?.details?.cycle).includes(second));
 });

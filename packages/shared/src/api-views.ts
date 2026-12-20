@@ -203,7 +203,7 @@ export interface WorkAssurance {
   reviewer_fixes: {
     task_id: string;
     agent_run_id: string;
-    review_round: number;
+    review_round: number | null;
     recorded_at: string;
     restore_failed: boolean;
     outcome: "applied" | "over_limit" | "tests_failed" | "not_allowed";

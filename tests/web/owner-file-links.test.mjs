@@ -40,11 +40,9 @@ test('paths inside a root become links in prose, inline code, code blocks and fi
     '[画像](file:///data/memory/materials/p/image%20one.png)',
   ].join('\n'));
   assert.deepEqual(hrefs(html), [HTML, WAV, `${API}/owner-files/materials/p/image.png`, PNG]);
-});
 
-test('a bare file:// path in prose and the root itself link too', () => {
-  const html = render('file:///data/memory/materials/p/index.html と /data/memory/materials');
-  assert.deepEqual(hrefs(html), [HTML, `${API}/owner-files/materials`]);
+  const bare = render('file:///data/memory/materials/p/index.html と /data/memory/materials');
+  assert.deepEqual(hrefs(bare), [HTML, `${API}/owner-files/materials`], 'a bare file:// path in prose and the root itself link too');
   assert.match(render('x /Users/x/shared files/a.txt'), /owner-files\/shared\/a\.txt/);
 });
 

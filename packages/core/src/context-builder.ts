@@ -6,6 +6,7 @@ import { designDocumentPath, designMockDirectory, isScreenDesignTask, readTestPo
 import { readStoredAcceptanceCriteria } from "@owl/shared/acceptance-criteria";
 import { readStoredTaskPlanContext } from "@owl/shared/task-necessity";
 import { uniqueSorted } from "./context-canonical";
+import { withCoreLoweredGoals } from "./goal-shortfalls";
 import type { CoreDatabase, JsonObject, TaskRow } from "./types";
 import type { IndexInjector } from "./memory/index-injector.js";
 import { searchQuery } from "./memory/memory-injector.js";
@@ -78,11 +79,13 @@ export function roleTaskView(row: TaskRow, dependsOn: readonly string[]): JsonOb
  * counters) is Core's own and is left out.
  */
 export function reviewerTaskView(row: TaskRow, dependsOn: readonly string[]): JsonObject {
+  const { criteria, lowered } = withCoreLoweredGoals(readStoredAcceptanceCriteria(row.acceptance_criteria_json, row.acceptance), row.goal_shortfalls_json as string | null | undefined);
   return {
     id: row.id,
     title: row.title,
     type: row.type,
-    acceptance_criteria: readStoredAcceptanceCriteria(row.acceptance_criteria_json, row.acceptance) as unknown as JsonObject[],
+    acceptance_criteria: criteria as unknown as JsonObject[],
+    ...(lowered.length === 0 ? {} : { goals_lowered_by_core: lowered }),
     ...planContextFields(row),
     ui_change: row.ui_change ?? "none",
     review_round: row.review_round,

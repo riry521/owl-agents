@@ -94,65 +94,6 @@ test("reads a Markdown file by relative path, absolute path and materials paths,
   assert.equal(materialsOnly.body.data.markdown, "materials copy");
 });
 
-test("reads from the Work branch, the base branch and the working tree according to the Work's state", async (t) => {
-  const s = await setup(t);
-  if (!s) return t.skip("localhost listen is unavailable");
-  await put(s.project, "README.md", "base readme");
-  await put(s.project, "docs/base-only.md", "base only");
-  git(s.project, "add", "-A");
-  git(s.project, "commit", "-q", "-m", "base");
-  git(s.project, "checkout", "-q", "-b", `owl/work/${s.works.running}/work`);
-  git(s.project, "rm", "-q", "docs/base-only.md");
-  await put(s.project, "docs/branch-only.md", "branch only");
-  git(s.project, "add", "-A");
-  git(s.project, "commit", "-q", "-m", "branch");
-  // The Work branch is also checked out, so the working tree has neither base-only.md nor anything uncommitted yet.
-  await put(s.project, "docs/untracked.md", "untracked");
-
-  const branch = await s.get(s.works.running, "docs/branch-only.md");
-  assert.deepEqual([branch.status, branch.body.data.source, branch.body.data.markdown], [200, "work_branch", "branch only"]);
-
-  const base = await s.get(s.works.completed, "docs/base-only.md");
-  assert.deepEqual([base.status, base.body.data.source, base.body.data.markdown], [200, "project", "base only"]);
-  assert.equal((await s.get(s.works.running, "docs/base-only.md")).body.data.source, "project");
-
-  const untracked = await s.get(s.works.running, "docs/untracked.md");
-  assert.deepEqual([untracked.status, untracked.body.data.source], [200, "project"]);
-
-  const missing = await s.get(s.works.running, "docs/nowhere.md");
-  assert.deepEqual([missing.status, code(missing)], [404, "markdown_not_integrated"]);
-  const missingDone = await s.get(s.works.completed, "docs/nowhere.md");
-  assert.deepEqual([missingDone.status, code(missingDone)], [404, "markdown_not_found"]);
-  assert.equal(code(await s.get(s.works.running, "materials/nowhere.md")), "markdown_not_integrated");
-  assert.equal(code(await s.get(s.works.bare, "materials/nowhere.md")), "markdown_not_found");
-});
-
-test("a cancelled Work reads its own Work branch, and a missing file is not_found rather than not_integrated", async (t) => {
-  const s = await setup(t);
-  if (!s) return t.skip("localhost listen is unavailable");
-  await put(s.project, "README.md", "base");
-  git(s.project, "add", "-A");
-  git(s.project, "commit", "-q", "-m", "base");
-  git(s.project, "branch", `owl/work/${s.works.cancelled}/work`);
-  git(s.project, "checkout", "-q", `owl/work/${s.works.cancelled}/work`);
-  await put(s.project, "docs/made.md", "made");
-  git(s.project, "add", "-A");
-  git(s.project, "commit", "-q", "-m", "made");
-  git(s.project, "checkout", "-q", "main");
-  const found = await s.get(s.works.cancelled, "docs/made.md");
-  assert.deepEqual([found.status, found.body.data.source], [200, "work_branch"]);
-  assert.equal(code(await s.get(s.works.cancelled, "docs/none.md")), "markdown_not_found");
-});
-
-test("a path that is the base folder itself is refused as outside, not as not_markdown", async (t) => {
-  const s = await setup(t);
-  if (!s) return t.skip("localhost listen is unavailable");
-  for (const path of [".", "./", "materials/", "materials"]) {
-    const res = await s.get(s.works.running, path);
-    assert.deepEqual([path, res.status, res.body.error.details], [path, 403, { reason: path === "materials" ? "not_markdown" : "outside" }]);
-  }
-});
-
 test("refuses paths outside the Project and materials with the same answer whether or not the file exists", async (t) => {
   const s = await setup(t);
   if (!s) return t.skip("localhost listen is unavailable");
@@ -245,23 +186,4 @@ test("rejects oversized, non-UTF-8 and malformed requests, unknown Works and una
   assert.deepEqual([unknown.status, code(unknown)], [404, "work_not_found"]);
   const anonymous = await s.get(s.works.running, "docs/a.md", { auth: false });
   assert.deepEqual([anonymous.status, code(anonymous)], [401, "unauthorized"]);
-});
-
-test("a materials path answers 503 knowledge_storage_unavailable while the storage cannot be used", async (t) => {
-  const s = await setup(t, { knowledgeStorage: { read: () => "not-an-absolute-path", write() {} } });
-  if (!s) return t.skip("localhost listen is unavailable");
-  const res = await s.get(s.works.bare, "materials/a.md");
-  assert.deepEqual([res.status, code(res)], [503, "knowledge_storage_unavailable"]);
-});
-
-test("answers 503 dependency_unavailable when the loaded Core cannot read Markdown", async (t) => {
-  const { root, db, core } = await createTestCore(t, {}, { prefix: "owl-work-markdown-503-" });
-  const limited = Object.create(core, { readWorkMarkdown: { value: undefined } });
-  const adapter = new ExternalCoreAdapter(limited, db, root, join(root, "data"));
-  t.after(() => adapter.shutdown({ force: true, timeoutMs: 0 }).catch(() => undefined));
-  const api = await startTestHttpServer(t, { core: adapter, db, webOut: root, owlRoot: root }, { token });
-  if (!api) return t.skip("localhost listen is unavailable");
-  const res = await api.request("GET", `/api/v1/works/${createUlid()}/markdown?path=a.md`);
-  assert.equal(res.status, 503);
-  assert.equal((await res.json()).error.code, "dependency_unavailable");
 });

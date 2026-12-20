@@ -2,6 +2,7 @@
 // killed after the grace period, whether the leader exited normally or not.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { chmod, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -110,6 +111,48 @@ test("an Executor run reaps group members left behind by the agent", async (t) =
   });
 });
 
+// A fake agent that starts a process in its own session (outside the agent's process group), writes into $TMPDIR and exits.
+const ESCAPING_AGENT = `#!/usr/bin/env node
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const { join } = require("node:path");
+process.stdin.resume();
+process.stdin.on("end", () => {
+  const escaped = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { detached: true, stdio: "ignore" });
+  escaped.unref();
+  writeFileSync(process.env.MEMBER_PID_FILE, JSON.stringify({ escaped: escaped.pid, tmp: process.env.TMPDIR }));
+  writeFileSync(join(process.env.TMPDIR, "scratch.txt"), "x");
+  process.stdout.write(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "done" }) + "\\n");
+  setTimeout(() => process.exit(0), 50);
+});
+`;
+
+test("a session ends processes that left the process group, keeps unrelated processes, and removes the per-run TMPDIR", async (t) => {
+  const root = await tempDir(t, "owl-reap-escape-");
+  const pidFile = join(root, "pids.json");
+  const unrelated = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { detached: true, stdio: "ignore" });
+  unrelated.unref();
+  let escaped = 0;
+  try {
+    const executable = join(root, "fake-agent.cjs");
+    await writeFile(executable, ESCAPING_AGENT, "utf8");
+    await chmod(executable, 0o755);
+    const provider = createCliProvider({ adapter: "claude-cli/v1", executablePath: executable, model: "m", env: baseEnv, reapGraceMs: 300 });
+    await provider.execute({
+      adapter: "claude-cli/v1", role: "worker", model: "m", prompt: "work", invocation_id: "inv-esc", cwd: root,
+      env: { ...baseEnv, MEMBER_PID_FILE: pidFile, OWL_PROVIDER_TIMEOUT_MS: "0", OWL_PROVIDER_IDLE_TIMEOUT_MS: "0" },
+    });
+    const recorded = JSON.parse(await readFile(pidFile, "utf8"));
+    escaped = recorded.escaped;
+    assert.equal(await waitFor(() => !alive(escaped), { timeoutMs: 5000 }), true, "escaped process is gone");
+    assert.equal(alive(unrelated.pid), true, "unrelated process keeps running");
+    assert.equal(await waitFor(() => !existsSync(recorded.tmp), { timeoutMs: 2000 }), true, "per-run TMPDIR is removed");
+  } finally {
+    safeKill(escaped);
+    safeKill(unrelated.pid);
+  }
+});
+
 test("createOutputCapture keeps the head or the tail under the limit and never splits a UTF-8 code point", () => {
   const head = createOutputCapture(4, "head");
   head.push(Buffer.from("abc"));
@@ -121,22 +164,24 @@ test("createOutputCapture keeps the head or the tail under the limit and never s
   assert.equal(tail.text(), "いう");
 });
 
-test("runProcess stops the whole group after the timeout and SIGKILLs a member that ignores SIGTERM", async (t) => {
-  let memberPid = 0;
-  const script = "const {spawn}=require('node:child_process');const c=spawn('sh',['-c','trap \"\" TERM; exec sleep 60'],{stdio:'ignore'});console.log(c.pid);setInterval(()=>{},1000)";
-  const result = await runProcess(process.execPath, ["-e", script], {
-    cwd: process.cwd(),
-    env: baseEnv,
-    timeoutMs: 600,
-    killGraceMs: 300,
-    onData: (stream, chunk) => { if (stream === "stdout") memberPid = Number(chunk.toString().trim()) || memberPid; },
-  });
-  t.after(() => safeKill(memberPid));
-  assert.equal(result.timedOut, true);
-  assert.ok(memberPid > 0);
-  assert.equal(await waitFor(() => !alive(memberPid), { timeoutMs: 5000 }), true);
+test("runProcess stops the whole group after the timeout and SIGKILLs a member that ignores SIGTERM, with the default stop mode and with reap", async (t) => {
+  for (const stopMode of [undefined, "reap"]) {
+    let memberPid = 0;
+    const script = "const {spawn}=require('node:child_process');const c=spawn('sh',['-c','trap \"\" TERM; exec sleep 60'],{stdio:'ignore'});console.log(c.pid);setInterval(()=>{},1000)";
+    const result = await runProcess(process.execPath, ["-e", script], {
+      cwd: process.cwd(),
+      env: baseEnv,
+      timeoutMs: 600,
+      killGraceMs: 300,
+      ...(stopMode ? { stopMode } : {}),
+      onData: (stream, chunk) => { if (stream === "stdout") memberPid = Number(chunk.toString().trim()) || memberPid; },
+    });
+    t.after(() => safeKill(memberPid));
+    assert.equal(result.timedOut, true, String(stopMode));
+    assert.ok(memberPid > 0);
+    assert.equal(await waitFor(() => !alive(memberPid), { timeoutMs: 5000 }), true, String(stopMode));
+  }
 });
-
 test("isPidAlive counts EPERM as alive only when asked to", (t) => {
   assert.equal(isPidAlive(process.pid, { epermAlive: false }), true);
   t.mock.method(process, "kill", () => { throw Object.assign(new Error("denied"), { code: "EPERM" }); });
@@ -152,16 +197,10 @@ test("signalProcessGroup skips the leader fallback only when the group is gone a
   assert.deepEqual(calls, []);
   signalProcessGroup(child, "SIGTERM");
   assert.deepEqual(calls, ["SIGTERM"]);
-});
-
-test("signalProcessGroup groupOnly never signals the child alone when the group send fails", () => {
-  const calls = [];
-  const child = { pid: 2_000_000_000, kill: (signal) => { calls.push(signal); return true; } };
+  calls.length = 0;
   signalProcessGroup(child, "SIGTERM", { groupOnly: true });
   signalProcessGroup({ kill: (signal) => { calls.push(signal); return true; } }, "SIGTERM", { groupOnly: true });
-  assert.deepEqual(calls, []);
-  signalProcessGroup(child, "SIGTERM");
-  assert.deepEqual(calls, ["SIGTERM"]);
+  assert.deepEqual(calls, [], "groupOnly never signals the child alone when the group send fails");
 });
 
 test("runProcess cancelKillOnClose drops the pending SIGKILL when the child closes; by default it still fires", async (t) => {
@@ -177,18 +216,6 @@ test("runProcess cancelKillOnClose drops the pending SIGKILL when the child clos
   assert.equal((await run(false)).timedOut, true);
   await waitFor(() => sent.length > 0, { timeoutMs: 2000 });
   assert.ok(sent.length > 0);
-});
-
-test("runProcess stopMode reap stops a member that ignores SIGTERM", async (t) => {
-  let memberPid = 0;
-  const script = "const {spawn}=require('node:child_process');const c=spawn('sh',['-c','trap \"\" TERM; exec sleep 60'],{stdio:'ignore'});console.log(c.pid);setInterval(()=>{},1000)";
-  const result = await runProcess(process.execPath, ["-e", script], {
-    cwd: process.cwd(), env: baseEnv, timeoutMs: 600, killGraceMs: 300, stopMode: "reap",
-    onData: (stream, chunk) => { if (stream === "stdout") memberPid = Number(chunk.toString().trim()) || memberPid; },
-  });
-  t.after(() => safeKill(memberPid));
-  assert.equal(result.timedOut, true);
-  assert.equal(await waitFor(() => !alive(memberPid), { timeoutMs: 5000 }), true);
 });
 
 test("runCliVersion with ignoreStdio spawns with stdio ignored: closed stdin, no stdout, no output limit", async () => {

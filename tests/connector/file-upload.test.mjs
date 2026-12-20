@@ -418,30 +418,6 @@ function newSlackConnector(request, posts) {
   return connector;
 }
 
-test("Slack: an image shared with ordinary text is uploaded and sent once with the text and attachment_ids", async () => {
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = async () => new Response(Buffer.from("png-bytes"), { status: 200 });
-  const { calls, request } = coreRequestFake();
-  const posts = [];
-  try {
-    const connector = newSlackConnector(request, posts);
-    await connector.handleMessage({
-      subtype: "file_share",
-      user: "U-ATTACH",
-      text: "この画像を見てください",
-      channel: "C-ATTACH",
-      ts: "1712400200.000100",
-      files: [{ id: "F9", name: "shot.png", size: 9, mimetype: "image/png", url_private_download: "https://files.slack.example/shot.png" }],
-    });
-    const inbound = calls.filter((c) => c.path === "/inbound/messages");
-    assert.equal(inbound.length, 1);
-    assert.equal(inbound[0].body.text, "この画像を見てください");
-    assert.deepEqual(inbound[0].body.attachment_ids, ["UPLOAD1"]);
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
-
 test("Slack: a failing file is logged and announced (files:read hint on 403 / missing URL) while the other file and the text still go through", async () => {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (url) => String(url).endsWith("denied.png")

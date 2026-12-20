@@ -35,9 +35,11 @@ test('createdState follows the Work now, not the action or action_error', () => 
   assert.equal(createdState(created({ action: 'start', work_state: 'memo' })), 'draft');
   assert.equal(createdState(created({ action_error: 'comment failed' })), 'draft');
   assert.equal(createdState({ id: 'e2', verdict: 'duplicate' }), null);
+  const failed = { action: 'start', action_error: 'comment failed' };
+  assert.equal(createdState(created({ ...failed, work_state: 'running' })), 'started');
 });
 
-test('verdict labels, tones and muted rows', () => {
+test('verdict labels and tones for every verdict, and muted rows', () => {
   assert.equal(verdictLabelKey(created()), 'autoWork.verdict.created_draft');
   assert.equal(verdictLabelKey(created({ work_state: 'running' })), 'autoWork.verdict.created_started');
   assert.equal(verdictLabelKey(created({ work_id: null })), 'autoWork.verdict.created_deleted');
@@ -53,14 +55,8 @@ test('verdict labels, tones and muted rows', () => {
   assert.equal(hasActionError({ action_error: 'x' }), true);
   assert.equal(hasActionError({ action_error: '' }), false);
   assert.equal(hasActionError({ action_error: null }), false);
-});
-
-test('start action with an action_error is draft or started by work_state, and every verdict has its label and tone', () => {
-  const failed = { action: 'start', action_error: 'comment failed' };
-  assert.equal(createdState(created({ ...failed, work_state: 'memo' })), 'draft');
-  assert.equal(createdState(created({ ...failed, work_state: 'running' })), 'started');
-  assert.equal(verdictLabelKey(created({ ...failed, work_state: 'running' })), 'autoWork.verdict.created_started');
-  assert.equal(hasActionError(created(failed)), true);
+  assert.equal(verdictLabelKey(created({ action: 'start', action_error: 'comment failed', work_state: 'running' })), 'autoWork.verdict.created_started');
+  assert.equal(hasActionError(created({ action: 'start', action_error: 'comment failed' })), true);
   const tones = {
     duplicate: 'amber', below_threshold: 'muted', daily_cap: 'amber', unauthorized: 'red', no_rule: 'muted',
     disabled: 'muted', not_worth: 'amber', judge_failed: 'red', judging: 'accent',
@@ -70,7 +66,6 @@ test('start action with an action_error is draft or started by work_state, and e
     assert.equal(verdictTone({ verdict }), tone);
   }
   assert.equal(verdictTone(created({ work_id: null })), 'green');
-  assert.equal(verdictLabelKey(created({ work_id: null })), 'autoWork.verdict.created_deleted');
 });
 
 test('label keys fall back for unknown values', () => {

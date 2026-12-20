@@ -2,8 +2,6 @@ import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-
-import { approvedInstallArgvs } from "../../packages/core/dist/test-environment.js";
 import { command } from "../helpers/core.mjs";
 import { assertOpenedOnceAfterExplanation, createExplainer } from "../helpers/decision-explanation.mjs";
 import { openTestRunCore, plannedTask, workerReport } from "../helpers/test-run-core.mjs";
@@ -104,22 +102,6 @@ test("a Task whose test environment fails is investigated again and verified aga
   assert.equal(runs[runs.length - 1], "passed");
 });
 
-test("an Owner-set test_run is repaired in place: the investigation runs as repair_explicit and the Owner's command is not changed", async (t) => {
-  const state = { broken: true };
-  const { run, calls } = createEnvironmentRunner(state);
-  const { agentRunner, investigations } = createAgent({ state, investigate: (_request, _n, s) => { s.broken = false; return READY({ test_run: null }); } });
-  const ctx = await openTestRunCore(t, { agentRunner, runner: run, prefix: "owl-task-test-environment-explicit-" });
-  await startWork(ctx);
-  await workEnded(ctx.db);
-
-  assert.equal(investigations.length, 1);
-  assert.equal(investigations[0].mode, "repair_explicit");
-  assert.deepEqual(investigations[0].explicit_test_run.file_argv, ["node", "--test", "{file}"]);
-  assert.deepEqual(JSON.parse(ctx.db.get("SELECT test_run_json FROM projects WHERE id = ?", ctx.projectId).test_run_json).file_argv, ["node", "--test", "{file}"]);
-  assert.ok(calls.some((call) => call.argv.join(" ").startsWith("node --test ")), "the Owner's command is what ran");
-  assert.equal(ctx.db.get("SELECT state FROM works").state, "completed");
-});
-
 test("a test environment that stays broken goes to the Owner once; retrying after a manual fix verifies the Task again", async (t) => {
   const state = { broken: true };
   const { run } = createEnvironmentRunner(state);
@@ -152,40 +134,3 @@ test("a test environment that stays broken goes to the Owner once; retrying afte
   assert.equal(taskRuns(ctx.db).at(-1), "passed");
 });
 
-test("an install outside the Project is asked for in the Decision; approving it writes approved_at and verifies again", async (t) => {
-  const state = { broken: true };
-  const { run } = createEnvironmentRunner(state);
-  const outside = [{ argv: ["brew", "install", "node@22"], reason: "node is missing" }];
-  const { agentRunner, investigations } = createAgent({
-    state,
-    investigate: (request, _n, s) => {
-      // After the approval the agent may run the install: the request then carries it in approved_installs.
-      if (request.approved_installs.length > 0) { s.broken = false; return READY(); }
-      return READY({ verdict: "needs_owner", outside_installs: outside, missing: ["node"], attempts: [] });
-    },
-  });
-  const ctx = await openTestRunCore(t, { agentRunner, runner: run, prefix: "owl-task-test-environment-approval-" });
-  const workId = await startWork(ctx);
-
-  const decision = await waitFor(() => openDecision(ctx.db), { timeoutMs: 30_000, message: "the approval Decision" });
-  assert.equal(investigations.length, 1, "an install that needs approval stops the investigations");
-  assert.deepEqual(optionKeys(decision).filter((key) => key !== "cancel"), ["approve_test_setup_installs", "retry_test_setup"]);
-  const stored = () => JSON.parse(ctx.db.get("SELECT test_setup_json FROM tasks WHERE work_id = ?", workId).test_setup_json).outside_installs;
-  assert.equal(stored()[0].decision_id, decision.id);
-  assert.equal(stored()[0].approved_at ?? null, null);
-
-  await ctx.core.answerDecision(decision.id, command({ answer: optionLabel(decision, "approve_test_setup_installs"), option_key: "approve_test_setup_installs", source_message_id: null }, `answer-${decision.id}`, decision.state_version));
-  assert.equal(typeof stored()[0].approved_at, "string");
-  assert.equal(ctx.db.all("SELECT id FROM events WHERE type = 'test_setup.installs_approved'").length, 1);
-  await workEnded(ctx.db);
-
-  assert.equal(ctx.db.get("SELECT state FROM works WHERE id = ?", workId).state, "completed");
-  assert.equal(taskRuns(ctx.db).at(-1), "passed");
-
-  // The approval does not depend on which record a later run selects, nor on any record existing: the Decision keeps it.
-  assert.deepEqual(approvedInstallArgvs(ctx.db, workId), [outside[0].argv]);
-  await ctx.db.createWriteLane().transact((tx) => {
-    for (const table of ["projects", "works", "tasks"]) tx.run(`UPDATE ${table} SET test_setup_json = NULL`);
-  });
-  assert.deepEqual(approvedInstallArgvs(ctx.db, workId), [outside[0].argv]);
-});

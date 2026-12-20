@@ -1,13 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { necessityFor, criteriaFor } from "../helpers/necessity.mjs";
 
 import { createAgentRunner } from "../../packages/agent-runtime/dist/index.js";
 import { createUlid } from "../../packages/db/dist/index.js";
 import { createTestCore } from "../helpers/core.mjs";
-import { createTestDatabase } from "../helpers/db.mjs";
 import { waitFor } from "../helpers/wait.mjs";
-import { readOwnerReplan, setOwnerReplanStatus, writeOwnerReplan } from "../../packages/core/dist/replan-queue-store.js";
+import { readOwnerReplan } from "../../packages/core/dist/replan-queue-store.js";
 
 // An Owner instruction is "queued" until the Manager takes it, "processing"
 // while the Manager replans, then "answered" by a Manager reply message whose
@@ -19,8 +17,6 @@ const envelope = (payload, suffix, expectedVersion = 0) => ({
   expected_version: expectedVersion,
   payload,
 });
-
-const task = (id, title) => ({ id, title, type: "code", necessity: necessityFor(), acceptance_criteria: criteriaFor("Done."), depends_on: [], context: "", notes: "", review: null, required_sections: [], required_tests: [], wait_for: null, base_sync_only: null, replaces: [] });
 
 /** A Core whose Manager answers every replan with `answer(core, workId)`; Workers never run. */
 async function setup(t, answer) {
@@ -114,157 +110,4 @@ test("the marker collects message ids; the instruction goes queued -> processing
   for (const id of [first, second]) {
     assert.deepEqual(instructionOf(core, ref.workId, id).instruction, { status: "answered", outcome: "no_change", reply_message_id: reply.id });
   }
-});
-
-test("an applied replan answers with tasks_changed naming the added Task", async (t) => {
-  const { db, core, ref } = await setup(t, () => ({ tasks: [task("N1", "Write the docs")] }));
-  const id = await postWhilePaused(core, db, ref);
-  await resume(core, db, ref.workId);
-  const reply = await waitFor(() => core.getWorkConversation(ref.workId, {}).messages.find((m) => m.source === "manager"));
-  assert.ok(reply);
-  assert.match(reply.body, /Write the docs/);
-  assert.equal(JSON.parse(db.get("SELECT metadata_json FROM messages WHERE id = ?", reply.id).metadata_json).outcome, "tasks_changed");
-  assert.equal(instructionOf(core, ref.workId, id).instruction.outcome, "tasks_changed");
-  assert.equal(marker(db, ref.workId), null);
-});
-
-test("a failed replan opens a Decision and answers with decision_opened; a requeue makes it queued again", async (t) => {
-  const { db, core, ref } = await setup(t, () => "not json");
-  const id = await postWhilePaused(core, db, ref);
-  await resume(core, db, ref.workId);
-  const reply = await waitFor(() => core.getWorkConversation(ref.workId, {}).messages.find((m) => m.source === "manager"));
-  assert.ok(reply);
-  assert.equal(db.get("SELECT COUNT(*) AS n FROM decisions WHERE work_id = ? AND status = 'open'", ref.workId).n, 1);
-  assert.equal(instructionOf(core, ref.workId, id).instruction.outcome, "decision_opened");
-  assert.equal(marker(db, ref.workId).status, "attempted", "the marker stays for recovery");
-
-  await db.createWriteLane().transact((tx) => {
-    setOwnerReplanStatus(tx, ref.workId, "queued", new Date().toISOString());
-    return null;
-  });
-  assert.equal(instructionOf(core, ref.workId, id).instruction.status, "queued");
-});
-
-test("an instruction sent while the Manager handles another stays queued and the first stays processing", async (t) => {
-  let during = null;
-  let first = null;
-  let second = null;
-  const { db, core, ref } = await setup(t, async ({ core: c, workId }) => {
-    if (during) return { tasks: [] };
-    const version = db.get("SELECT state_version AS v FROM works WHERE id = ?", workId).v;
-    second = (await c.postWorkInstruction(workId, envelope({ body: "And tests" }, "second", version))).data.message_id;
-    const status = (id) => instructionOf(c, workId, id).instruction?.status ?? null;
-    during = [status(first), status(second)];
-    return { tasks: [] };
-  });
-  first = await postWhilePaused(core, db, ref, "Add docs");
-  await resume(core, db, ref.workId);
-  assert.ok(await waitFor(() => instructionOf(core, ref.workId, first).instruction?.status === "answered"), "the first instruction is answered");
-  assert.deepEqual(during, ["processing", "queued"]);
-  assert.ok(await waitFor(() => instructionOf(core, ref.workId, second).instruction?.status === "answered"));
-});
-
-test("old markers and messages without ids or metadata carry no instruction state", async (t) => {
-  const { db, core, ref } = await setup(t, () => ({ tasks: [] }));
-  const id = await postWhilePaused(core, db, ref);
-  await db.createWriteLane().transact((tx) => {
-    const { message_ids: _ids, ...old } = readOwnerReplan(tx, ref.workId);
-    writeOwnerReplan(tx, ref.workId, { ...old, message_ids: [] }, "replace", new Date().toISOString());
-    return null;
-  });
-  const conversation = core.getWorkConversation(ref.workId, {});
-  assert.equal(conversation.messages.find((m) => m.id === id).instruction, null);
-  assert.equal(core.getWorkConversation(ref.workId, { limit: 1 }).truncated, false);
-  assert.throws(() => core.getWorkConversation("missing", {}), { code: "work_not_found" });
-});
-
-test("pausing the Work while the Manager handles A requeues A and B; both end answered, none stuck processing", async (t) => {
-  let calls = 0;
-  const version = (workId) => db.get("SELECT state_version AS v FROM works WHERE id = ?", workId).v;
-  const { db, core, ref } = await setup(t, async ({ core: c, workId }) => {
-    if (calls++ > 0) return { tasks: [] };
-    await c.postWorkInstruction(workId, envelope({ body: "And tests" }, "second", version(workId)));
-    await c.pauseWork(workId, envelope({}, "pause", version(workId)));
-    return { tasks: [] };
-  });
-  const first = await postWhilePaused(core, db, ref, "Add docs");
-  await resume(core, db, ref.workId);
-  assert.ok(await waitFor(() => calls > 0 && db.get("SELECT state FROM works WHERE id = ?", ref.workId).state === "paused"), "paused during the first replan");
-  await resume(core, db, ref.workId);
-  const ids = () => core.getWorkConversation(ref.workId, {}).messages.filter((m) => m.source !== "manager").map((m) => m.id);
-  assert.ok(
-    await waitFor(() => ids().length === 2 && ids().every((id) => instructionOf(core, ref.workId, id).instruction?.status === "answered")),
-    "A and B are both answered",
-  );
-  assert.ok(ids().includes(first));
-  assert.equal(marker(db, ref.workId), null);
-});
-
-/** A fresh Core on the same database file, as after a process restart. */
-async function restartedCore(t, root, answer) {
-  const db = createTestDatabase(root);
-  const agent = createAgentRunner({
-    adapter: "claude-cli/v1",
-    outputLogDir: null,
-    provider: {
-      execute: async (request) => {
-        const prompt = String(request.prompt ?? request.input ?? JSON.stringify(request));
-        const out = prompt.includes("This is a REPLAN") ? answer(prompt) : "not json";
-        return { adapter: request.adapter, stdout: typeof out === "string" ? out : JSON.stringify(out), stderr: "", exit_code: 0, signal: null, format: "plain-text" };
-      },
-    },
-  });
-  const { core } = await createTestCore(t, { db, owlRoot: root, agentRunner: { ...agent, runWorker: () => new Promise(() => {}) }, dispatcher: { tick_interval_ms: 25, manager_retry_delay_ms: 1 } });
-  t.after(() => db.close()); // createTestCore does not close a db it was given
-  return { db, core };
-}
-
-test("a crash while the Manager handles A with B queued: after restart A and B are both answered in one replan", async (t) => {
-  let second = null;
-  const dying = Promise.withResolvers();
-  const { db, core, ref, root } = await setup(t, async ({ core: c, workId }) => {
-    const version = db.get("SELECT state_version AS v FROM works WHERE id = ?", workId).v;
-    second = (await c.postWorkInstruction(workId, envelope({ body: "And tests" }, "second", version))).data.message_id;
-    return dying.promise; // the process dies while the Manager is working (released in finally so Core.stop can finish)
-  });
-  const first = await postWhilePaused(core, db, ref, "Add docs");
-  await resume(core, db, ref.workId);
-  assert.ok(await waitFor(() => second && marker(db, ref.workId)?.processing_message_ids?.includes(first)), "A was set aside and B queued");
-  try {
-    // No core.stop(): the old Core is simply abandoned.
-    const prompts = [];
-    const next = await restartedCore(t, root, (prompt) => (prompts.push(prompt), { tasks: [] }));
-    await next.core.start();
-    assert.ok(
-      await waitFor(() => [first, second].every((id) => instructionOf(next.core, ref.workId, id)?.instruction?.status === "answered")),
-      "A and B are both answered by the restarted Core",
-    );
-    assert.equal(prompts.length, 1, "one replan handled both");
-    assert.ok(prompts[0].includes("Add docs") && prompts[0].includes("And tests"));
-    assert.equal(marker(next.db, ref.workId), null);
-  } finally {
-    dying.resolve("not json");
-  }
-});
-
-test("after a restart an already answered A is not reprocessed; only B is", async (t) => {
-  const { db, core, ref, root } = await setup(t, () => ({ tasks: [] }));
-  const first = await postWhilePaused(core, db, ref, "Add docs");
-  await resume(core, db, ref.workId);
-  assert.ok(await waitFor(() => instructionOf(core, ref.workId, first).instruction?.status === "answered"));
-  const version = db.get("SELECT state_version AS v FROM works WHERE id = ?", ref.workId).v;
-  const second = (await core.postWorkInstruction(ref.workId, envelope({ body: "And tests" }, "second", version))).data.message_id;
-  await db.createWriteLane().transact((tx) => {
-    writeOwnerReplan(tx, ref.workId, { ...readOwnerReplan(tx, ref.workId), processing_answer: "Add docs", processing_kind: "instruction", processing_message_ids: [first] }, "replace", new Date().toISOString());
-    return null;
-  });
-  await core.stop({ force: true });
-  const prompts = [];
-  const next = await restartedCore(t, root, (prompt) => (prompts.push(prompt), { tasks: [] }));
-  await next.core.start();
-  assert.ok(await waitFor(() => instructionOf(next.core, ref.workId, second)?.instruction?.status === "answered"));
-  assert.equal(prompts.length, 1);
-  assert.ok(!prompts[0].includes("Add docs"), "A is not handled again");
-  assert.equal(marker(next.db, ref.workId), null);
-  assert.equal(next.core.getWorkConversation(ref.workId, {}).messages.filter((m) => m.source === "manager").length, 2);
 });

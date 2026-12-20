@@ -47,6 +47,7 @@ Owl removes data that nothing reads after a Work ends, so `owl.sqlite` and `data
 - Finished Works: when a Work completes or is cancelled, and for every finished Work at startup, Core clears delivered outbox rows, clone-use rows of completed Tasks, review verification reports, every report but each Task's latest, and the payloads of `test_run.completed`, `agent.started` and the report and usage of `agent.exited`. Work, Task and event rows stay. To keep everything, set the `work_data_retention` row of the `settings` table to `{"enabled": false}`.
 - Artifacts: files under `data/artifacts` are removed 14 days after their Work ended. Core checks once an hour.
 - Temp files: config files that Core hands to agent CLIs live in one `owl-process-*` directory per process under the system temp directory, and are removed when no launch uses them or when the process exits.
+- Agent runs: each run gets its own TMPDIR (`owl-run-*`) and a mark in its environment (`OWL_RUN_MARK`). When the run ends, Core stops the process group and any marked process that left it, and removes the TMPDIR.
 
 SQLite reuses freed pages but does not shrink the file by itself. To shrink it, stop the server, back up `owl.sqlite`, and run `sqlite3 owl.sqlite "PRAGMA wal_checkpoint(TRUNCATE); VACUUM;"`. Upgrading to 0.16.0 runs one VACUUM at the first startup, which can take a few minutes on a large database.
 
@@ -374,9 +375,19 @@ before/after comparison of a live server or another Work) is sent back to the Ma
 retried. A Worker marks it `unverifiable` in `verification.acceptance[].status`; a Reviewer returns
 verdict `acceptance_defect` with `acceptance_defects` (`criterion_id`, `criterion`, `reason`,
 `suggestion`). Either way Core records `task.acceptance_defect_reported` (`source` = `worker` or
-`reviewer`), runs the Manager with `failure.kind = acceptance_defect`, and the Manager rewrites only
-those criteria into checks the Task can run. This does not increase `no_progress_count`, the failure
-counters or `review_limits`. The Worker run is still recorded as completed, so it is counted in
+`reviewer`) and runs the Manager with `failure.kind = acceptance_defect`, also for criteria that come
+from the Owner. For a named Owner criterion that the Owner has not answered about, Core accepts only a
+repair that keeps its `kind` and `requirement` and records a reason: a different check, an added
+dependency, or moving the part the Task cannot verify to a new later Task. Core opens a
+`criteria_unverifiable` Decision when the Manager answers that only the Owner can settle it
+(`owner_needed`), or when the `criteria_too_strict` recovery limit is 0. When the repairs are used up and the only open
+criteria are unverifiable, Core does not open a Decision: it records them as goal shortfalls with the
+reason and lets the Task succeed. The Manager declares the state outside the Task in `outside_state`;
+a required criterion with an `outside_state` is rejected by plan quality
+(`criterion_outside_state_required`). Each change is
+recorded as `criteria.relaxed`, and the final report, `work.completed` (`owl_decision_lines`) and the
+completion notification say what Owl changed and why. This does not increase `no_progress_count`, the
+failure counters or `review_limits`. The Worker run is still recorded as completed, so it is counted in
 `lineage_worker_runs`, but the limit gates do not block the rewrite: the smallest limits still reach it.
 
 ### Minimum verification per Task type

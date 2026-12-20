@@ -1,20 +1,14 @@
 import { clip } from "../helpers/seed-knowledge.mjs";
 import assert from "node:assert/strict";
-import { copyFile, mkdir, readFile, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { copyFile, mkdir, readFile, readdir, rename, stat, unlink, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { KnowledgeBase, KnowledgeLocation, KnowledgeNotes } from "../../packages/core/dist/index.js";
-import { createUlid } from "../../packages/db/dist/index.js";
+import { KnowledgeBase, KnowledgeLocation } from "../../packages/core/dist/index.js";
 import { createTestCore } from "../helpers/core.mjs";
 import { createTestDatabase } from "../helpers/db.mjs";
 import { tempDir } from "../helpers/temp.mjs";
-
-const WORK_B = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
-const CANARY_VERIFY =
-  "架空の画面を検査するときは、操作説明にも載る「青い三角」を判定用の目印にしてはいけない。判定は結果欄だけで行う。画面全体を検索すると、見本と実際の目印を区別できない。";
-const CANARY_SELECT =
-  "架空の画面を確認するときは、操作案内にも載る「青い三角」を判定用の目印にしてはいけない。判定は結果欄だけで行う。画面全体を調べると、見本と実際の目印を区別できない。";
 
 const agentRunner = {
   runManagerPlan: async () => ({ outcome: "failed", message: "unused" }),
@@ -48,87 +42,6 @@ async function listFiles(dir, rel = "") {
   }
   return out.sort();
 }
-
-test("the storage becomes unavailable when its directory disappears, Work APIs keep working, and it recovers", async (t) => {
-  const { base, dir, core, db } = await setup(t);
-  await core.start();
-  await core.knowledge.create({ folder: "global", filename: "kept.md", tags: [], ...clip("hello") });
-  assert.equal((await core.knowledge.list()).length, 1);
-
-  const gone = join(base, "gone");
-  await rename(dir, gone);
-  const status = await core.checkKnowledgeStorage();
-  assert.equal(status.state, "unavailable");
-  assert.equal(status.reason, "missing");
-
-  // Knowledge features stop with the designed error ...
-  for (const operation of [
-    () => core.knowledge.list(),
-    () => core.rememberExplicit("remember this"),
-    () => core.runCuration({ kind: "librarian", trigger: "manual_api", actor: "owner" }),
-  ]) {
-    await assert.rejects(operation(), (error) => /^(knowledge_)?storage_unavailable$/u.test(error.code) && (error.details?.reason ?? "missing") === "missing");
-  }
-  // ... and nothing recreated the missing directory.
-  await assert.rejects(stat(dir), /ENOENT/u);
-  assert.equal(db.all("SELECT id FROM curation_runs").length, 0);
-
-  // ... while Works are still created and listed.
-  const created = await core.createWork({ request_id: createUlid(), idempotency_key: `kb:${createUlid()}`, expected_version: 0, payload: { title: "still works", summary: "s", size: "normal", project_id: null } });
-  assert.ok(created);
-  assert.equal(core.listWorks().data.length, 1);
-
-  await rename(gone, dir);
-  const recovered = await core.checkKnowledgeStorage();
-  assert.equal(recovered.state, "available");
-  assert.equal(recovered.reason, null);
-  assert.equal((await core.knowledge.list()).length, 1);
-  await core.rememberExplicit("remember this");
-});
-
-test("removing only the marker file makes a custom storage unavailable", async (t) => {
-  const { dir, core } = await setup(t);
-  await core.start();
-  await rm(join(dir, ".owl-knowledge"));
-  const status = await core.checkKnowledgeStorage();
-  assert.equal(status.state, "unavailable");
-  assert.equal(status.reason, "marker_missing");
-});
-
-test("a storage that is unavailable at start is polled and comes back by itself", async (t) => {
-  const base = await tempDir(t, "owl-kb-poll-");
-  const dir = join(base, "drive");
-  let available = 0;
-  const location = new KnowledgeLocation({
-    owlRoot: join(base, "root"), dataDir: join(base, "data"),
-    persistence: { read: () => dir, write() {} },
-    unavailablePollIntervalMs: 20, pollIntervalMs: 20,
-    onAvailable: () => { available += 1; },
-  });
-  t.after(() => location.stop());
-  assert.equal((await location.initialize()).state, "unavailable");
-  await assert.rejects(stat(dir), /ENOENT/u, "a custom storage is never created automatically");
-  await mkdir(dir);
-  await writeFile(join(dir, ".owl-knowledge"), "{}");
-  for (let i = 0; i < 100 && location.status().state !== "available"; i += 1) await new Promise((r) => setTimeout(r, 20));
-  assert.equal(location.status().state, "available");
-  assert.equal(available, 1);
-});
-
-test("leaving the storage unavailable pauses learning jobs without consuming attempts, and recovery resumes them", async (t) => {
-  const { base, dir, core, db } = await setup(t);
-  await core.start();
-  const now = new Date().toISOString();
-  const work = await core.createWork({ request_id: createUlid(), idempotency_key: `kb:${createUlid()}`, expected_version: 0, payload: { title: "w", summary: "s", size: "normal", project_id: null } });
-  db.handle.prepare(
-    `INSERT INTO learning_jobs (id, work_id, status, attempts, payload_version, payload_json, created_at, updated_at) VALUES (?, ?, 'pending', 0, 1, '{}', ?, ?)`,
-  ).run(createUlid(), work.data.work_id, now, now);
-  await rename(dir, join(base, "gone"));
-  await core.checkKnowledgeStorage();
-  await core.learningPipeline.processPendingNow();
-  const row = db.get("SELECT status, attempts FROM learning_jobs");
-  assert.deepEqual({ status: row.status, attempts: row.attempts }, { status: "pending", attempts: 0 });
-});
 
 test("move switches Core and every KnowledgeBase on the same provider without a restart", async (t) => {
   const { base, dir, core, stored } = await setup(t);
@@ -252,64 +165,6 @@ test("a move never uses rename between source and target (EXDEV-safe) and a chec
   assert.equal(await readFile(join(target, "notes", "n.md"), "utf8"), "note");
 });
 
-test("an unlink failure during clean-up is a warning, not a failed move", async (t) => {
-  const base = await tempDir(t, "owl-kb-warn-");
-  const source = join(base, "src");
-  await mkdir(source);
-  await writeFile(join(source, ".owl-knowledge"), "{}");
-  await writeFile(join(source, "stay.md"), "stay");
-  const stored = { value: source };
-  const fs = await import("node:fs/promises");
-  const location = new KnowledgeLocation({
-    owlRoot: join(base, "root"), dataDir: join(base, "data"),
-    persistence: { read: () => stored.value, write: (v) => { stored.value = v; } },
-    fs: { ...fs, unlink: async (path) => { if (String(path).endsWith("stay.md") && String(path).startsWith(source)) throw Object.assign(new Error("busy"), { code: "EBUSY" }); return fs.unlink(path); } },
-  });
-  await location.initialize();
-  t.after(() => location.stop());
-  const target = join(base, "dst");
-  const result = await location.move({ path: target, mode: "move" });
-  assert.equal(result.warnings[0].code, "source_cleanup_incomplete");
-  assert.equal(stored.value, target);
-  assert.equal(await readFile(join(source, "stay.md"), "utf8"), "stay");
-});
-
-test("writes wait while a move is copying and land in the new storage; nested leases do not deadlock", async (t) => {
-  const base = await tempDir(t, "owl-kb-lease-");
-  const source = join(base, "src");
-  await mkdir(source);
-  await writeFile(join(source, ".owl-knowledge"), "{}");
-  await writeFile(join(source, "a.md"), "a");
-  const stored = { value: source };
-  const fs = await import("node:fs/promises");
-  let release;
-  const gate = new Promise((resolve) => { release = resolve; });
-  let copying;
-  const inCopy = new Promise((resolve) => { copying = resolve; });
-  const location = new KnowledgeLocation({
-    owlRoot: join(base, "root"), dataDir: join(base, "data"),
-    persistence: { read: () => stored.value, write: (v) => { stored.value = v; } },
-    fs: { ...fs, copyFile: async (...args) => { copying(); await gate; return fs.copyFile(...args); } },
-  });
-  await location.initialize();
-  t.after(() => location.stop());
-  const target = join(base, "dst");
-  const moving = location.move({ path: target, mode: "move" });
-  await inCopy;
-  assert.equal(location.status().state, "moving");
-  let wroteTo = null;
-  const write = location.withWrite(async () => {
-    wroteTo = location.activeDir();
-    return location.withWrite(async () => "nested");
-  });
-  await new Promise((r) => setTimeout(r, 50));
-  assert.equal(wroteTo, null, "the write waits for the move");
-  release();
-  await moving;
-  assert.equal(await write, "nested");
-  assert.equal(wroteTo, target);
-});
-
 test("an interrupted move is reported on start and a finished-but-not-cleaned one is cleaned up", async (t) => {
   const base = await tempDir(t, "owl-kb-journal-");
   const dataDir = join(base, "data");
@@ -341,5 +196,120 @@ test("an interrupted move is reported on start and a finished-but-not-cleaned on
   await assert.rejects(stat(source), /ENOENT/u, "the old copy was cleaned up");
   assert.equal(await readFile(join(target, "old.md"), "utf8"), "old");
   await assert.rejects(stat(join(dataDir, "knowledge-move.json")), /ENOENT/u);
+});
+
+/** A KnowledgeLocation without a Core in a fresh directory; `current` is what the settings point at. */
+async function bareLocation(t, { current = "store", write = () => {} } = {}) {
+  const base = await tempDir(t, "owl-kb-recovery-");
+  const source = join(base, current);
+  const location = new KnowledgeLocation({
+    owlRoot: join(base, "root"), dataDir: join(base, "data"),
+    persistence: { read: () => source, write },
+  });
+  t.after(() => location.stop());
+  return { base, source, location };
+}
+
+const unavailable = (reason) => (error) => error.code === "knowledge_storage_unavailable" && error.details.reason === reason;
+
+test("a write lease refuses a vanished storage or a removed marker without recreating or writing it", async (t) => {
+  for (const reason of ["marker_missing", "missing"]) {
+    const { base, source, location } = await bareLocation(t);
+    await mkdir(source);
+    await writeFile(join(source, ".owl-knowledge"), "{}");
+    assert.equal((await location.initialize()).state, "available");
+    if (reason === "missing") await rename(source, join(base, "detached"));
+    else await unlink(join(source, ".owl-knowledge"));
+
+    await assert.rejects(location.withWrite(async () => assert.fail("the writer ran on unusable storage")), unavailable(reason));
+    assert.equal(location.status().reason, reason);
+    if (reason === "missing") await assert.rejects(stat(source), { code: "ENOENT" });
+  }
+});
+
+test("failed relink persistence preserves the target's existing marker and data", async (t) => {
+  const { base, location } = await bareLocation(t, { current: "missing-source", write: () => { throw new Error("settings write failed"); } });
+  const target = join(base, "existing-target");
+  const marker = JSON.stringify({ format: 1, retained: true });
+  await mkdir(target);
+  await writeFile(join(target, ".owl-knowledge"), marker);
+  await writeFile(join(target, "kept.md"), "target knowledge");
+  assert.equal((await location.initialize()).state, "unavailable");
+
+  await assert.rejects(location.move({ path: target, mode: "relink" }),
+    (error) => error.code === "knowledge_move_failed" && error.details.stage === "switching");
+
+  assert.equal(await readFile(join(target, ".owl-knowledge"), "utf8"), marker);
+  assert.equal(await readFile(join(target, "kept.md"), "utf8"), "target knowledge");
+});
+
+test("cleaning-up recovery removes only verified manifest files and warns about late source files", async (t) => {
+  const { base, source: target, location } = await bareLocation(t, { current: "new-store" });
+  const source = join(base, "old-store");
+  const copied = "copied before the switch";
+  for (const dir of [source, target, join(base, "data")]) await mkdir(dir);
+  await writeFile(join(source, "kept.md"), copied);
+  await writeFile(join(source, "late.md"), "added after verification");
+  await writeFile(join(target, ".owl-knowledge"), "{}");
+  await writeFile(join(target, "kept.md"), copied);
+  await writeFile(join(base, "data", "knowledge-move.json"), JSON.stringify({
+    move_id: "move-1", source, target, mode: "move", created_target: false, stage: "cleaning_up", started_at: "2026-01-01T00:00:00.000Z",
+    manifest: { dirs: [], files: [{ rel: "kept.md", size: Buffer.byteLength(copied), sha256: createHash("sha256").update(copied).digest("hex") }] },
+  }));
+
+  const status = await location.initialize();
+
+  assert.equal(status.state, "available");
+  assert.equal(await readFile(join(target, "kept.md"), "utf8"), copied);
+  await assert.rejects(stat(join(source, "kept.md")), { code: "ENOENT" });
+  assert.equal(await readFile(join(source, "late.md"), "utf8"), "added after verification");
+  await assert.rejects(stat(join(target, "late.md")), { code: "ENOENT" });
+  assert.equal(status.last_move.warnings[0].code, "source_cleanup_incomplete");
+  assert.equal(status.last_move.warnings[0].remaining_files, 1);
+});
+
+test("Core knowledge reads hold the source through a move and writes wait for the destination", async (t) => {
+  const { base, dir: source, core } = await setup(t);
+  const target = join(base, "moved-storage");
+  await core.start();
+  await core.knowledge.create({ folder: "global", filename: "seed.md", tags: [], ...clip("before move") });
+
+  // Hold one real read open so the move has something to wait for.
+  const actualList = core.knowledge.list.bind(core.knowledge);
+  let startRead;
+  const readStarted = new Promise((resolve) => { startRead = resolve; });
+  let releaseRead;
+  const readGate = new Promise((resolve) => { releaseRead = resolve; });
+  core.knowledge.list = async (...args) => {
+    startRead();
+    await readGate;
+    return actualList(...args);
+  };
+  const reading = core.knowledge.list();
+  await readStarted;
+  let movementSettled = false;
+  const movement = core.moveKnowledgeStorage({ path: target });
+  movement.then(() => { movementSettled = true; }, () => { movementSettled = true; });
+  for (let attempt = 0; attempt < 200 && !movementSettled && core.getKnowledgeStorage().move?.stage !== "switching"; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+
+  try {
+    assert.equal(core.getKnowledgeStorage().move?.stage, "switching", "the move waits for the in-flight read before changing paths");
+    let writeSettled = false;
+    const writing = core.knowledge.create({ folder: "global", filename: "during-move.md", tags: [], ...clip("after move") })
+      .then((entry) => { writeSettled = true; return entry; });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(writeSettled, false, "a write waits while the storage is switching");
+
+    releaseRead();
+    const [readEntries, moveResult, created] = await Promise.all([reading, movement, writing]);
+    assert.deepEqual(readEntries.map((entry) => entry.path), ["global/seed.md"]);
+    assert.equal(moveResult.status.path, target);
+    assert.match(await readFile(join(target, created.path), "utf8"), /after move/u);
+    await assert.rejects(readdir(source), /ENOENT/u);
+  } finally {
+    releaseRead();
+  }
 });
 

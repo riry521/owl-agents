@@ -230,3 +230,6 @@ export function readVerificationPolicySettings(value: unknown, warn?: (message: 
     }, "limits", warn),
   };
 }
+
+/** Prefix of a verification.checks name that records an actual test run; Core reads only this mark, never the words after it. */
+export const TEST_RUN_CHECK_PREFIX = "test-run: ";

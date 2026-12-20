@@ -42,18 +42,15 @@ test("an explicit answer prefix routes free text to the single open Decision and
   }
 });
 
-test("an explicit answer prefix still matches option keys/labels exactly", () => {
+test("an explicit answer prefix matches option keys/labels exactly, but a bare option label reaches the Advisor as ordinary conversation", () => {
   const intent = classifyIntent({ text: "回答: 承認" }, [optionDecision]);
   assert.deepEqual(intent, { kind: "decision_answer", decisionId: optionDecision.id, answer: "承認", optionKey: "approve", optionLabel: "承認" });
+  const bare = classifyIntent({ text: "承認" }, [optionDecision]);
+  assert.equal(bare.kind, "conversation");
+  assert.equal(bare.text, "承認");
 });
 
-test("a bare option label with no explicit answer prefix reaches the Advisor as ordinary conversation", () => {
-  const intent = classifyIntent({ text: "承認" }, [optionDecision]);
-  assert.equal(intent.kind, "conversation");
-  assert.equal(intent.text, "承認");
-});
-
-test("prefixed free text is not routed when the target Decision is ambiguous or free text is not allowed", () => {
+test("prefixed free text is not routed when the target Decision is ambiguous, free text is not allowed, or the answer is empty", () => {
   // Several open and no id: ask which one instead of silently reaching the Advisor.
   const ambiguous = classifyIntent({ text: "回答: 進めて" }, [freeTextDecision, { ...optionDecision }]);
   assert.equal(ambiguous.kind, "decision_clarification");
@@ -62,11 +59,8 @@ test("prefixed free text is not routed when the target Decision is ambiguous or 
   assert.match(ambiguous.text, /回答 <ID>: 内容/u);
   const closed = classifyIntent({ text: "回答: 進めて" }, [{ ...freeTextDecision, allow_free_text: false }]);
   assert.equal(closed.kind, "decision_clarification");
-});
-
-test("an empty explicit answer is not submitted", () => {
-  const intent = classifyIntent({ text: "回答:   " }, [freeTextDecision]);
-  assert.notEqual(intent.kind, "decision_answer");
+  // An empty explicit answer is never submitted.
+  assert.notEqual(classifyIntent({ text: "回答:   " }, [freeTextDecision]).kind, "decision_answer");
 });
 
 // --- Fix 4: button answers always send source_message_id ---------------------

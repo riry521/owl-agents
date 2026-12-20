@@ -502,8 +502,8 @@ export function WorkDetailView({ workId: workIdProp, onBack }: WorkDetailViewPro
                             {t(reviewNotes.get(tk.id)?.kind === 'skipped' ? 'work.reviewSkipped' : 'work.reviewForced', { reason })}
                           </div>
                         ))}
-                        {reviewerFixes.get(tk.id)?.map((fix) => (
-                          <Fragment key={fix.recordedAt + fix.outcome}>
+                        {reviewerFixes.get(tk.id)?.map((fix, index) => (
+                          <Fragment key={`${fix.recordedAt}:${fix.outcome}:${index}`}>
                             {fix.restoreFailed && <div className="row__sub">{t('work.reviewerFixRestoreFailed')}</div>}
                             {fix.restoreFailed ? null : fix.outcome === 'applied' ? (
                               <>
@@ -613,14 +613,20 @@ export function WorkDetailView({ workId: workIdProp, onBack }: WorkDetailViewPro
                   </tr>
                 </thead>
                 <tbody>
-                  {data.auto_recovery.relaxations.map((r) => (
-                    <tr key={`${r.task_id}:${r.criterion_id}:${r.at}`}>
+                  {data.auto_recovery.relaxations.map((r, index) => (
+                    <tr key={`${r.task_id}:${r.criterion_id}:${r.at}:${index}`}>
                       <td>{r.task_title ?? r.task_id}</td>
                       <td>{r.criterion_id}</td>
                       <td>{r.original.text}</td>
-                      <td>{r.relaxed.text}</td>
-                      <td>{r.reason}</td>
-                      <td>{r.keeps}</td>
+                      {r.method === 'dropped_by_owner' ? (
+                        <td colSpan={3}>{t('work.relaxedDropped')}</td>
+                      ) : (
+                        <>
+                          <td>{r.relaxed.text}</td>
+                          <td>{r.reason}</td>
+                          <td>{r.keeps}</td>
+                        </>
+                      )}
                     </tr>
                   ))}
                 </tbody>

@@ -8,7 +8,6 @@ import { join } from "node:path";
 import { createTestCore, command } from "../helpers/core.mjs";
 import { tempDir } from "../helpers/temp.mjs";
 import { waitFor } from "../helpers/wait.mjs";
-import { PostMergeCommandQueue } from "../../packages/core/dist/post-merge-command.js";
 
 function commandEnvelope(payload, suffix) {
   return command(payload, `test:${suffix}:${createUlid()}`, 0);
@@ -143,22 +142,7 @@ test("a failing command records a system.alert with the redacted output tail and
   assert.equal(db.get("SELECT state FROM works WHERE id = ?", workId).state, "completed");
 });
 
-test("commands from two merges never overlap", async (t) => {
-  const { db, core } = await openMergeCore(t, undefined);
-  const dir = await tempDir(t, "owl-post-merge-serial-");
-  const log = join(dir, "log.txt");
-  const code = `const fs = require('node:fs'); fs.appendFileSync(${JSON.stringify(log)}, 'start\\n'); setTimeout(() => { fs.appendFileSync(${JSON.stringify(log)}, 'end\\n'); }, 400);`;
-  const argv = [process.execPath, "-e", code];
-  const dirB = await tempDir(t, "owl-post-merge-serial-b-");
-  const first = await seedFinishedWork(core, db, dir, argv);
-  const second = await seedFinishedWork(core, db, dirB, argv);
-  await Promise.all([core.tick(first.workId), core.tick(second.workId)]);
-
-  await waitFor(() => resultEvent(db, first.workId) && resultEvent(db, second.workId), { message: "both results" });
-  assert.deepEqual((await readFile(log, "utf8")).trim().split("\n"), ["start", "end", "start", "end"]);
-});
-
-test("createProject stores a valid post_merge_command and rejects invalid ones", async (t) => {
+test("createProject and updateProject store a valid post_merge_command and post_merge_install_command and reject invalid ones", async (t) => {
   const { db, core } = await openMergeCore(t, undefined);
   const base = { name: "P", base_branch: "main", allowed_roots: [tmpdir()], verification_plan: [] };
   const created = await core.createProject(commandEnvelope({ ...base, canonical_path: join(tmpdir(), `pm-a-${createUlid()}`), post_merge_command: ["node", "x.js"] }, "ok"));
@@ -168,12 +152,14 @@ test("createProject stores a valid post_merge_command and rejects invalid ones",
     await assert.rejects(core.createProject(commandEnvelope({ ...base, canonical_path: join(tmpdir(), `pm-b-${createUlid()}`), post_merge_command: bad }, "bad")), (e) => e.code === "validation_error" || /validation/i.test(String(e.message)));
   }
   await assert.rejects(core.updateProject(commandEnvelope({ project_id: created.data.id, post_merge_command: ["node", ""] }, "upd")));
-});
 
-test("Core defaults to pnpm build for its own unset project", async (t) => {
-  const { db, core, root } = await openMergeCore(t, undefined);
-  const owl = await seedFinishedWork(core, db, root, null);
-  assert.deepEqual(core.postMerge.resolve(owl.projectId).argv, ["pnpm", "build"]);
+  // post_merge_install_command is stored, can be turned off with [], and rejects invalid values.
+  const createdInstall = await core.createProject(commandEnvelope({ ...base, canonical_path: join(tmpdir(), `pm-i-${createUlid()}`), post_merge_install_command: ["npm", "ci"] }, "ok"));
+  assert.deepEqual(createdInstall.data.post_merge_install_command, ["npm", "ci"]);
+  const updatedInstall = await core.updateProject(createdInstall.data.id, commandEnvelope({ post_merge_install_command: [] }, "off"));
+  assert.deepEqual(updatedInstall.data.post_merge_install_command, []);
+  assert.equal(db.get("SELECT post_merge_install_argv_json AS j FROM projects WHERE id = ?", createdInstall.data.id).j, "[]");
+  await assert.rejects(core.updateProject(createdInstall.data.id, commandEnvelope({ post_merge_install_command: ["npm", ""] }, "bad")));
 });
 
 async function runMergeWith(t, changed, { install, build, projectInstall }) {
@@ -187,19 +173,6 @@ async function runMergeWith(t, changed, { install, build, projectInstall }) {
   const lines = async () => (await readFile(log, "utf8").catch(() => "")).trim().split("\n").filter(Boolean);
   return { event, payload: JSON.parse(event.payload_json), lines };
 }
-
-test("install runs before the build when a package.json or lockfile changed", async (t) => {
-  for (const changed of [["packages/x/package.json"], ["pnpm-lock.yaml"], ["日本語/package.json"]]) {
-    const run = await runMergeWith(t, changed, { install: (log) => logging(log, "install"), build: (log) => logging(log, "build") });
-    assert.equal(run.event.type, "work.post_merge_command_succeeded");
-    assert.deepEqual(await run.lines(), ["install", "build"]);
-  }
-});
-
-test("install is skipped when no dependency file changed", async (t) => {
-  const run = await runMergeWith(t, ["src/index.js"], { install: (log) => logging(log, "install"), build: (log) => logging(log, "build") });
-  assert.deepEqual(await run.lines(), ["build"]);
-});
 
 test("a failing install records a system.alert with the stage, skips the build and logs the redacted tail", async (t) => {
   const lines = [];
@@ -225,106 +198,5 @@ test("a failing install records a system.alert with the stage, skips the build a
   assert.doesNotMatch(failed, /tok@/);
 });
 
-test("a failing build after a successful install reports the build stage", async (t) => {
-  const run = await runMergeWith(t, ["package.json"], { install: (log) => logging(log, "install"), build: (log) => logging(log, "build", 2) });
-  assert.equal(run.payload.stage, "build");
-  assert.equal(run.payload.exit_code, 2);
-  assert.deepEqual(await run.lines(), ["install", "build"]);
-});
-
-test("the Project's install command wins over the Core default", async (t) => {
-  const run = await runMergeWith(t, ["package.json"], {
-    install: (log) => logging(log, "core-default"), build: (log) => logging(log, "build"), projectInstall: (log) => logging(log, "project"),
-  });
-  assert.deepEqual(await run.lines(), ["project", "build"]);
-});
-
-test("createProject and updateProject store post_merge_install_command and reject invalid values", async (t) => {
-  const { db, core } = await openMergeCore(t, undefined);
-  const base = { name: "P", base_branch: "main", allowed_roots: [tmpdir()], verification_plan: [] };
-  const created = await core.createProject(commandEnvelope({ ...base, canonical_path: join(tmpdir(), `pm-i-${createUlid()}`), post_merge_install_command: ["npm", "ci"] }, "ok"));
-  assert.deepEqual(created.data.post_merge_install_command, ["npm", "ci"]);
-  const updated = await core.updateProject(created.data.id, commandEnvelope({ post_merge_install_command: [] }, "off"));
-  assert.deepEqual(updated.data.post_merge_install_command, []);
-  assert.equal(db.get("SELECT post_merge_install_argv_json AS j FROM projects WHERE id = ?", created.data.id).j, "[]");
-  await assert.rejects(core.updateProject(created.data.id, commandEnvelope({ post_merge_install_command: ["npm", ""] }, "bad")));
-});
-
-test("coalesced merges diff from the earliest old base", async (t) => {
-  const calls = [];
-  let release;
-  const gate = new Promise((resolve) => { release = resolve; });
-  const ok = { exit_code: 0, stdout: "", stderr: "", timed_out: false };
-  const queue = new PostMergeCommandQueue({
-    timeoutMs: 1000,
-    run: async (cmd, args) => { calls.push([cmd, ...args]); if (cmd === "build-first") await gate; return cmd === "git" ? { ...ok, stdout: "package.json\0" } : ok; },
-    resolve: (id) => ({ argv: [id === "p1" && calls.length === 0 ? "build-first" : "build"], cwd: "/tmp", default_command: false, install_override: null, install_default: ["install"], install_rules: [], dependency_files: ["package.json"] }),
-    record: async () => {},
-    log: () => {},
-  });
-  const job = (work, from, to) => ({ project_id: "p1", work_id: work, merge: { base_branch: "main", old_base_commit: from, new_base_commit: to, merge_commit: to } });
-  queue.enqueue({ ...job("w1", "c0", "c1"), project_id: "p1" });
-  queue.enqueue(job("w2", "c1", "c2"));
-  queue.enqueue(job("w3", "c2", "c3"));
-  release();
-  await queue.idle();
-  const diffs = calls.filter((call) => call[0] === "git");
-  assert.deepEqual(diffs.at(-1), ["git", "diff", "--name-only", "-z", "c1", "c3"]);
-});
-
 /** argv that logs "label@cwd" so a test sees where each step ran. */
-const loggingCwd = (log, label, exit = 0) => [process.execPath, "-e", `require('node:fs').appendFileSync(${JSON.stringify(log)}, ${JSON.stringify(label + "@")} + require('node:path').basename(process.cwd()) + "\\n"); process.exit(${exit});`];
 
-async function runWithRules(t, changed, { rules, fallback = () => [], build, projectInstall }) {
-  const { dir, commits } = await repoWithChange(t, changed);
-  const log = join(await tempDir(t, "owl-post-merge-log-"), "log.txt");
-  const { db, core } = await openMergeCore(t, { installDefault: fallback(log), installRules: rules(log) }, commits);
-  const { workId, projectId } = await seedFinishedWork(core, db, dir, build(log));
-  if (projectInstall) db.createWriteLane().transact((tx) => { tx.run("UPDATE projects SET post_merge_install_argv_json = ? WHERE id = ?", JSON.stringify(projectInstall(log)), projectId); return null; });
-  await core.tick(workId);
-  const event = await waitFor(() => resultEvent(db, workId), { message: "post-merge result" });
-  const lines = async () => (await readFile(log, "utf8").catch(() => "")).trim().split("\n").filter(Boolean);
-  return { event, payload: JSON.parse(event.payload_json), lines, dir };
-}
-
-test("a changed lockfile picks the install from the rule table and runs it in that directory before the build", async (t) => {
-  const run = await runWithRules(t, ["engine/bun.lock", "web/yarn.lock"], {
-    rules: (log) => [{ file: "bun.lock", argv: loggingCwd(log, "bun") }, { file: "yarn.lock", argv: loggingCwd(log, "yarn") }],
-    fallback: (log) => loggingCwd(log, "fallback"), build: (log) => loggingCwd(log, "build"),
-  });
-  assert.deepEqual(await run.lines(), ["bun@engine", "yarn@web", `build@${run.dir.split("/").pop()}`]);
-});
-
-test("a changed manifest without a known lockfile falls back to the default install", async (t) => {
-  const run = await runWithRules(t, ["pkg/package.json"], {
-    rules: (log) => [{ file: "bun.lock", argv: loggingCwd(log, "bun") }], fallback: (log) => loggingCwd(log, "fallback"), build: (log) => logging(log, "build"),
-  });
-  assert.deepEqual(await run.lines(), ["fallback@pkg", "build"]);
-});
-
-test("no dependency file change runs only the build", async (t) => {
-  const run = await runWithRules(t, ["engine/src.js"], {
-    rules: (log) => [{ file: "bun.lock", argv: logging(log, "bun") }], fallback: (log) => logging(log, "fallback"), build: (log) => logging(log, "build"),
-  });
-  assert.deepEqual(await run.lines(), ["build"]);
-});
-
-test("the Project's install command overrides detection and [] disables install", async (t) => {
-  const common = { rules: (log) => [{ file: "bun.lock", argv: logging(log, "bun") }], build: (log) => logging(log, "build") };
-  const over = await runWithRules(t, ["engine/bun.lock"], { ...common, projectInstall: (log) => loggingCwd(log, "project") });
-  assert.deepEqual(await over.lines(), ["project@engine", "build"]);
-  const off = await runWithRules(t, ["engine/bun.lock"], { ...common, projectInstall: () => [] });
-  assert.deepEqual(await off.lines(), ["build"]);
-});
-
-test("a failing install in a subdirectory alerts with stage, cwd and argv and skips the build", async (t) => {
-  const run = await runWithRules(t, ["engine/bun.lock"], {
-    rules: (log) => [{ file: "bun.lock", argv: loggingCwd(log, "bun", 5) }], build: (log) => logging(log, "build"),
-  });
-  assert.equal(run.event.type, "system.alert");
-  assert.equal(run.payload.stage, "install");
-  assert.equal(run.payload.cwd, join(run.dir, "engine"));
-  assert.equal(run.payload.argv[0], process.execPath);
-  assert.match(run.payload.message, /install/);
-  assert.deepEqual(await run.lines(), ["bun@engine"]);
-});

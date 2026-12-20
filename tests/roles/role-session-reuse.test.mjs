@@ -99,7 +99,7 @@ function reviewerRequest(invocationId, summary = "Review summary") {
   };
 }
 
-const planTask = { id: "T1", title: "A", type: "code", acceptance_criteria: [{ id: "AC1", text: "Done.", check: "node --test tests/a.test.mjs", serves: "the request", if_omitted: "not met", check_weight: "light", kind: "work_check", weight_reason: "" }], necessity: { serves: "the request", if_omitted: "not met" }, depends_on: [], required_sections: [], required_tests: [], wait_for: null, base_sync_only: null, replaces: [], context: "", notes: "", review: null };
+const planTask = { id: "T1", title: "A", type: "code", acceptance_criteria: [{ id: "AC1", text: "Done.", check: "node --test tests/a.test.mjs", serves: "the request", if_omitted: "not met", check_weight: "light", kind: "work_check", weight_reason: "", outside_state: "" }], necessity: { serves: "the request", if_omitted: "not met" }, depends_on: [], required_sections: [], required_tests: [], wait_for: null, base_sync_only: null, replaces: [], context: "", notes: "", review: null };
 
 function filledOutput(prompt) {
   const template = outputTemplate(prompt);

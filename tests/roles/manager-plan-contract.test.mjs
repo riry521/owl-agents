@@ -7,7 +7,7 @@ import { waitFor } from "../helpers/wait.mjs";
 
 // The Manager prompt asks only for {"tasks":[...]}. A provider that follows
 // the prompt exactly must still yield a plan Core accepts.
-const criterion = { id: "AC1", text: "Migration applies cleanly.", check: "node --test tests/db/migration.test.mjs", serves: "archiving", if_omitted: "no archive", check_weight: "light", weight_reason: "", kind: "work_check" };
+const criterion = { id: "AC1", text: "Migration applies cleanly.", check: "node --test tests/db/migration.test.mjs", serves: "archiving", if_omitted: "no archive", check_weight: "light", weight_reason: "", outside_state: "", kind: "work_check" };
 const promptCompliantPlan = {
   tasks: [
     { id: "T1", title: "Add archived_at migration", type: "code", acceptance_criteria: [criterion], necessity: { serves: "archiving", if_omitted: "no archive" }, depends_on: [], required_sections: [], required_tests: [], wait_for: null, base_sync_only: null, assigned_designer: null, replaces: [], context: "", notes: "", review: null },
@@ -52,12 +52,6 @@ test("Manager plan with only a free-text acceptance, or an unnumbered criterion,
     const result = await runnerReturning({ tasks: [task] }).runManagerPlan({ work: { id: "work-legacy-plan", title: "Archive Works" }, mode: "plan" }).catch((error) => error);
     assert.match(String(result.code ?? result.error_key ?? result.message), /manager_plan_invalid|manager_output_schema/u);
   }
-});
-
-test("role-shaped Manager plan without an explicit event is reported as work.planned", async () => {
-  const runner = runnerReturning(promptCompliantPlan);
-  const result = await runner.runManagerPlan({ work: { id: "work-role-plan", title: "Archive Works" }, mode: "plan" });
-  assert.equal(result.event, "work.planned");
 });
 
 test("Manager plan still rejects an event that contradicts the requested mode", async () => {

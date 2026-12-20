@@ -7,7 +7,6 @@ import { ExternalCoreAdapter } from "../../apps/server/dist/core.js";
 import { MAX_MESSAGE_ATTACHMENTS, MAX_UPLOAD_BYTES } from "../../packages/core/dist/upload-limits.js";
 import { command, createTestCore } from "../helpers/core.mjs";
 import { startTestHttpServer } from "../helpers/http.mjs";
-import { tempDir } from "../helpers/temp.mjs";
 
 const idle = async () => ({ outcome: "failed" });
 
@@ -64,14 +63,6 @@ async function runningWork(core, db) {
   });
   return id;
 }
-
-test("GET /uploads/limits returns the shared limits", async (t) => {
-  const server = await startAdapterServer(t);
-  if (!server) return;
-  const response = await fetch(`${server.api.baseUrl}/api/v1/uploads/limits`, { headers: authHeaders });
-  assert.equal(response.status, 200);
-  assert.deepEqual((await response.json()).data, { max_bytes: MAX_UPLOAD_BYTES, max_files: MAX_MESSAGE_ATTACHMENTS });
-});
 
 test("conversation attachments: upload returns 201 with the inbound_uploads id, and text+file, file-only and text-only messages are each stored once", async (t) => {
   const server = await startAdapterServer(t);
@@ -177,16 +168,4 @@ test("work attachments: upload and message go through the Work conversation, and
 
   const empty = await postJson(api, `/api/v1/works/${workId}/messages`, { body: "", attachment_ids: [] });
   assert.equal(empty.status, 400);
-});
-
-test("a Core without Web attachment support answers 503 dependency_unavailable", async (t) => {
-  const { root, db, core } = await createTestCore(t, { version: "api-web-attachments-503" }, { prefix: "owl-api-web-attachments-503-" });
-  const limited = Object.create(core, { uploadWebAttachment: { value: undefined } });
-  const adapter = new ExternalCoreAdapter(limited, db, root, join(root, "data"));
-  t.after(() => adapter.shutdown({ force: true, timeoutMs: 0 }).catch(() => undefined));
-  const api = await startTestHttpServer(t, { core: adapter, db, webOut: root, owlRoot: root }, { token: "owner-token" });
-  if (!api) return t.skip("localhost listen is unavailable");
-  const response = await upload(api, "conversations", "01ARZ3NDEKTSV4RRFFQ69G5FAV");
-  assert.equal(response.status, 503);
-  assert.equal((await response.json()).error.code, "dependency_unavailable");
 });

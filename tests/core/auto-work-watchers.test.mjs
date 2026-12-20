@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { FailureWatchTrigger } from "../../packages/core/dist/auto-work/triggers/failure-notice.js";
-import { PeriodicRunner } from "../../packages/core/dist/auto-work/periodic-runner.js";
 import { FakeClock } from "../helpers/clock.mjs";
 import { tempDir } from "../helpers/temp.mjs";
 import { waitFor } from "../helpers/wait.mjs";
@@ -31,7 +30,7 @@ function setup({ watch, commandRunner = async () => ({ exit_code: 0, stdout: "",
   return { clock, signals, alerts, trigger };
 }
 
-test("a log line that matches the pattern becomes a log_error signal with its context", async (t) => {
+test("a log line that matches the pattern becomes a log_error signal with its context, and two settings for one log file both see the new lines", async (t) => {
   const dir = await tempDir(t, "owl-auto-work-watch-");
   const path = join(dir, "app.log");
   await writeFile(path, "old ERROR before watching\n");
@@ -50,39 +49,20 @@ test("a log line that matches the pattern becomes a log_error signal with its co
   await clock.advanceTo(seconds(60));
   await settle();
   assert.equal(signals.length, 1, "lines already read are not read again");
+  {
+    const dir = await tempDir(t, "owl-auto-work-watch-");
+    const path = join(dir, "app.log");
+    await writeFile(path, "");
+    const { clock, signals, trigger } = setup({ watch: { logs: [{ path, pattern: "ERROR", kind: "log_error" }, { path, pattern: "WARN", kind: "other" }] } });
+    t.after(() => trigger.stop());
+    await appendFile(path, "ERROR one\nWARN two\n");
+    await clock.advanceTo(seconds(30));
+    await waitFor(() => signals.length === 2);
+    assert.deepEqual(signals.map((signal) => [signal.kind, signal.title]), [["log_error", "ERROR one"], ["other", "WARN two"]]);
+  }
 });
 
-test("a file that gets shorter is read again from its start", async (t) => {
-  const dir = await tempDir(t, "owl-auto-work-watch-");
-  const path = join(dir, "app.log");
-  await writeFile(path, "");
-  const { clock, signals, trigger } = setup({ watch: { logs: [{ path, pattern: "FATAL", kind: "log_error" }] } });
-  t.after(() => trigger.stop());
-  await appendFile(path, "padding padding padding padding\nFATAL one\n");
-  await clock.advanceTo(seconds(30));
-  await waitFor(() => signals.length === 1);
-  await writeFile(path, "FATAL two\n");
-  await clock.advanceTo(seconds(60));
-  await waitFor(() => signals.length === 2);
-  assert.deepEqual(signals.map((signal) => signal.title), ["FATAL one", "FATAL two"]);
-});
-
-test("an unreadable log file is reported once and read when it appears", async (t) => {
-  const dir = await tempDir(t, "owl-auto-work-watch-");
-  const path = join(dir, "later.log");
-  const { clock, signals, alerts, trigger } = setup({ watch: { logs: [{ path, pattern: "FATAL", kind: "log_error" }] } });
-  t.after(() => trigger.stop());
-  await clock.advanceTo(seconds(60));
-  await waitFor(() => alerts.length >= 1);
-  await settle();
-  assert.equal(alerts.length, 1);
-  assert.equal(alerts[0].kind, "auto_work_watch_failed");
-  await writeFile(path, "FATAL arrived\n");
-  await clock.advanceTo(seconds(90));
-  await waitFor(() => signals.length === 1);
-});
-
-test("a command that exits with 1 becomes a process_failed signal; one that exits with 0 does not", async (t) => {
+test("a command that exits with 1 becomes a process_failed signal, one that exits with 0 does not, and one that cannot start is reported without a signal", async (t) => {
   const exits = [0, 1];
   const calls = [];
   const commandRunner = async (argv, cwd, timeoutMs) => {
@@ -108,41 +88,16 @@ test("a command that exits with 1 becomes a process_failed signal; one that exit
   assert.match(signal.detail, /boom/);
   assert.deepEqual(signal.dedupe, { kind: "id", value: "./check.sh\0--quick" });
   assert.deepEqual(signal.failure, { exit_code: 1, command: "./check.sh --quick", log_path: null });
-});
-
-test("a command that cannot start is reported and makes no signal", async (t) => {
-  const { clock, signals, alerts, trigger } = setup({
-    commandRunner: async () => { throw new Error("spawn ENOENT"); },
-    watch: { commands: [{ argv: ["nope"], interval_minutes: 1, kind: "process_failed" }] },
-  });
-  t.after(() => trigger.stop());
-  await clock.advanceTo(minutes(3));
-  assert.equal(signals.length, 0);
-  assert.equal(alerts.length, 1);
-});
-
-test("two settings for one log file both see the new lines", async (t) => {
-  const dir = await tempDir(t, "owl-auto-work-watch-");
-  const path = join(dir, "app.log");
-  await writeFile(path, "");
-  const { clock, signals, trigger } = setup({ watch: { logs: [{ path, pattern: "ERROR", kind: "log_error" }, { path, pattern: "WARN", kind: "other" }] } });
-  t.after(() => trigger.stop());
-  await appendFile(path, "ERROR one\nWARN two\n");
-  await clock.advanceTo(seconds(30));
-  await waitFor(() => signals.length === 2);
-  assert.deepEqual(signals.map((signal) => [signal.kind, signal.title]), [["log_error", "ERROR one"], ["other", "WARN two"]]);
-});
-
-test("a command's own cwd is used; without one the Project's directory is", async (t) => {
-  const calls = [];
-  const commandRunner = async (argv, cwd) => { calls.push(cwd); return { exit_code: 0, stdout: "", stderr: "", timed_out: false }; };
-  const { clock, trigger } = setup({
-    commandRunner,
-    watch: { commands: [{ argv: ["a"], interval_minutes: 1, kind: "process_failed", cwd: "/work/project/sub" }, { argv: ["b"], interval_minutes: 1, kind: "process_failed" }] },
-  });
-  t.after(() => trigger.stop());
-  await clock.advanceTo(minutes(1));
-  assert.deepEqual(calls.sort(), ["/work/project", "/work/project/sub"]);
+  {
+    const { clock, signals, alerts, trigger } = setup({
+      commandRunner: async () => { throw new Error("spawn ENOENT"); },
+      watch: { commands: [{ argv: ["nope"], interval_minutes: 1, kind: "process_failed" }] },
+    });
+    t.after(() => trigger.stop());
+    await clock.advanceTo(minutes(3));
+    assert.equal(signals.length, 0);
+    assert.equal(alerts.length, 1);
+  }
 });
 
 test("nothing is read or run while disabled, and turning it off stops a running watch", async (t) => {
@@ -167,24 +122,5 @@ test("nothing is read or run while disabled, and turning it off stops a running 
   assert.equal(runs, 1);
   on.trigger.reconfigure(config(watch, false), "proj1");
   await on.clock.advanceTo(minutes(3));
-  assert.equal(runs, 1);
-});
-
-test("PeriodicRunner does not run at once, does not overlap runs, and stops", async () => {
-  const clock = new FakeClock(T0);
-  let release;
-  let runs = 0;
-  const runner = new PeriodicRunner({ intervalMs: 1000, clock, run: () => { runs += 1; return new Promise((resolve) => { release = resolve; }); } });
-  runner.start();
-  assert.equal(runs, 0);
-  await clock.advanceTo(seconds(1));
-  assert.equal(runs, 1);
-  assert.equal(runner.isRunning(), true);
-  await clock.advanceTo(seconds(3));
-  assert.equal(runs, 1, "a run still going is not stacked");
-  release();
-  const stopping = runner.stop();
-  await stopping;
-  await clock.advanceTo(seconds(10));
   assert.equal(runs, 1);
 });

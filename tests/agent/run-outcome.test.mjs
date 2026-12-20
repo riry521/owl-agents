@@ -337,28 +337,22 @@ test("a reviewer failure after a side effect is not retryable", async () => {
   assert.match(result.error_key, /^side_effect_failure:/u);
 });
 
-test("a codex tool call that started but never completed counts as a side effect", async () => {
-  const started = JSON.stringify({ type: "item.started", item: { type: "mcp_tool_call", server: "slack", tool: "post_message" } });
-  const runner = createAgentRunner({
-    adapter: "codex-cli/v1",
-    outputLogDir: null,
-    provider: { toolNamesInLine, execute: async (request) => ({ adapter: request.adapter, stdout: `${started}\n`, stderr: "stream disconnected", exit_code: 1, signal: null, format: "provider-json" }) },
-  });
-  const result = await runner.runWorker(sideEffectWorkerRequest);
-  assert.equal(result.retry_allowed, false);
-  assert.match(result.error_key, /^side_effect_failure:/u);
-});
-
-test("a codex shell command (command_execution) counts as a side effect by default", async () => {
-  const started = JSON.stringify({ type: "item.started", item: { type: "command_execution", command: "curl -X POST https://example.com" } });
-  const runner = createAgentRunner({
-    adapter: "codex-cli/v1",
-    outputLogDir: null,
-    provider: { toolNamesInLine, execute: async (request) => ({ adapter: request.adapter, stdout: `${started}\n`, stderr: "stream disconnected", exit_code: 1, signal: null, format: "provider-json" }) },
-  });
-  const result = await runner.runWorker(sideEffectWorkerRequest);
-  assert.equal(result.retry_allowed, false);
-  assert.match(result.error_key, /^side_effect_failure:/u);
+test("a codex tool call that started but never completed, or a shell command, counts as a side effect by default", async () => {
+  const startedItems = [
+    { type: "mcp_tool_call", server: "slack", tool: "post_message" },
+    { type: "command_execution", command: "curl -X POST https://example.com" },
+  ];
+  for (const item of startedItems) {
+    const started = JSON.stringify({ type: "item.started", item });
+    const runner = createAgentRunner({
+      adapter: "codex-cli/v1",
+      outputLogDir: null,
+      provider: { toolNamesInLine, execute: async (request) => ({ adapter: request.adapter, stdout: `${started}\n`, stderr: "stream disconnected", exit_code: 1, signal: null, format: "provider-json" }) },
+    });
+    const result = await runner.runWorker(sideEffectWorkerRequest);
+    assert.equal(result.retry_allowed, false, item.type);
+    assert.match(result.error_key, /^side_effect_failure:/u, item.type);
+  }
 });
 
 test("a role-shaped Manager finalize failure after a side effect keeps the side-effect classification", async () => {

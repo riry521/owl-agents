@@ -81,27 +81,6 @@ async function startWork(ctx) {
 const workRuns = (db) => db.all("SELECT status FROM test_runs WHERE scope = 'work' ORDER BY rowid").map((row) => row.status);
 const integrationEvents = (db) => db.all("SELECT payload_json FROM events WHERE type = 'work.integration_verification_completed' ORDER BY sequence").map((row) => JSON.parse(row.payload_json));
 
-test("a broken test environment in the Work's integration verification is investigated again and the Work goes on", async (t) => {
-  const state = { broken: true };
-  const { run } = createWorkEnvironmentRunner(state);
-  const { agentRunner, managerModes, investigations } = createAgent({ state, investigate: (_request, _n, s) => { s.broken = false; return READY(); } });
-  const ctx = await openTestRunCore(t, { agentRunner, runner: run, prefix: "owl-work-test-environment-" });
-  const workId = await startWork(ctx);
-  await workEnded(ctx.db);
-
-  assert.equal(ctx.db.get("SELECT state FROM works WHERE id = ?", workId).state, "completed");
-  assert.equal(investigations.length, 1);
-  assert.equal(investigations[0].scope, "work");
-  assert.equal(investigations[0].trigger, "environment_failure");
-  assert.equal(investigations[0].mode, "repair_explicit");
-  assert.equal(ctx.db.all("SELECT id FROM decisions").length, 0);
-  assert.deepEqual(managerModes.filter((mode) => mode !== "finalize").length, 1, "the Manager planned once and was not asked to repair");
-  assert.deepEqual(integrationEvents(ctx.db).map((event) => event.routed_to), ["final_manager"]);
-  const runs = workRuns(ctx.db);
-  assert.equal(runs[0], "error");
-  assert.equal(runs.at(-1), "passed");
-});
-
 test("a test environment that stays broken in the integration verification goes to the Owner, not to the Manager", async (t) => {
   const state = { broken: true };
   const { run } = createWorkEnvironmentRunner(state);

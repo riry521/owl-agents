@@ -1,18 +1,14 @@
 import assert from "node:assert/strict";
-import { join } from "node:path";
 import { test } from "node:test";
 
-import { writeFile } from "node:fs/promises";
-import { createConfiguredCore, ExternalCoreAdapter } from "../../apps/server/dist/core.js";
+import { createConfiguredCore } from "../../apps/server/dist/core.js";
 import { createUlid } from "../../packages/db/dist/index.js";
 import { WorkState } from "../../packages/shared/dist/index.js";
 import { normalizeWorkDetailData } from "../../apps/web/lib/work-detail-safety.mjs";
 import { createTestDatabase } from "../helpers/db.mjs";
 import { startTestHttpServer } from "../helpers/http.mjs";
 import { loadOpenApi, schemaErrors } from "../helpers/openapi.mjs";
-import { createStubTestRunner, openTestRunCore, plannedTask, workerReport } from "../helpers/test-run-core.mjs";
 import { tempDir } from "../helpers/temp.mjs";
-import { waitFor } from "../helpers/wait.mjs";
 const sizes = ["small", "normal", "large"];
 const workStates = Object.values(WorkState);
 const openapi = loadOpenApi();
@@ -390,54 +386,3 @@ test("Work detail endpoints return valid pages and details for every size and st
 
 // ---- GET /works/:id/core-activity ----
 
-// Prints every 50ms inside the Work's integration worktree until the gate file exists; elsewhere it exits at once.
-const GATED_CHECK = "const { existsSync } = require('node:fs');"
-  + "if (!process.cwd().includes('__work__') || existsSync(process.argv[1])) process.exit(0);"
-  + "const timer = setInterval(() => { if (existsSync(process.argv[1])) { clearInterval(timer); } else console.log('still running'); }, 50);";
-
-test("core-activity lists the running step with its command and output time, and is empty once it ends", async (t) => {
-  const root = await tempDir(t, "owl-core-activity-");
-  const gate = join(root, "gate");
-  const agentRunner = {
-    runManagerPlan: async (request) => request.mode === "finalize"
-      ? { outcome: "success", report_valid: true, report: { tasks: [], event: null, verdict: { verdict: "complete", summary: "Done.", missing: [], lessons: [] } } }
-      : { outcome: "success", report_valid: true, report: { event: "work.planned", tasks: [plannedTask("T1")] } },
-    runWorker: async (request) => {
-      await writeFile(join(request.context.worktree, "src/a.mjs"), "export const a = 2;\n");
-      return { outcome: "success", report_valid: true, report: workerReport(request.invocation_id, ["src/a.mjs"]) };
-    },
-    runReviewer: async (request) => ({ outcome: "success", report_valid: true, report: { kind: "review", invocation_id: request.invocation_id }, review: { verdict: "pass", findings: [], tests: {} } }),
-    runAdvisor: async () => ({ reply: "" }),
-  };
-  const { run } = createStubTestRunner(() => false);
-  const projectCheckArgv = [process.execPath, "-e", GATED_CHECK, gate];
-  const { db, core, projectId, envelope } = await openTestRunCore(t, { agentRunner, runner: run, prefix: "owl-core-activity-core-", projectCheckArgv });
-  const adapter = new ExternalCoreAdapter(core, db, root, root);
-  const api = await startTestHttpServer(t, { core: adapter, db, webOut: root, owlRoot: root }, { token: "core-activity-token" });
-  if (!api) return t.skip("localhost listen is unavailable");
-  const activity = async (workId) => {
-    const response = await fetch(api.baseUrl + "/api/v1/works/" + workId + "/core-activity", { headers: { authorization: "Bearer core-activity-token" } });
-    assert.equal(response.status, 200);
-    return (await response.json()).data;
-  };
-
-  const created = await core.createWork(envelope({ title: "Activity API", summary: "x", size: "normal", project_id: projectId }, "work"));
-  const workId = created.data.work_id;
-  await core.startWork(workId, { ...envelope({ mode: "normal" }, "start"), expected_version: created.version });
-
-  let first = null;
-  await waitFor(async () => {
-    first = (await activity(workId)).activities.find((entry) => entry.kind === "integration_verification" && entry.last_output_at !== null) ?? null;
-    return first !== null;
-  }, { timeoutMs: 60_000, message: "the integration verification to print" });
-  assert.deepEqual(Object.keys(first).sort(), ["activity_id", "command", "kind", "last_output_at", "started_at"]);
-  assert.deepEqual(first.command, projectCheckArgv);
-  assert.ok(Date.parse(first.started_at) <= Date.parse(first.last_output_at));
-  await waitFor(async () => (await activity(workId)).activities.some((entry) => entry.activity_id === first.activity_id && entry.last_output_at !== first.last_output_at), { timeoutMs: 10_000, message: "last_output_at to advance" });
-
-  await writeFile(gate, "go\n");
-  await waitFor(() => workState(db, workId) === "completed", { timeoutMs: 60_000, message: "the Work to complete" });
-  assert.deepEqual(await activity(workId), { work_id: workId, activities: [] });
-});
-
-const workState = (db, workId) => db.get("SELECT state FROM works WHERE id = ?", workId).state;

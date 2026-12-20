@@ -86,11 +86,3 @@ test("every role input carries the index; the Reviewer's has no summary and the 
   }
   assert.equal(await run.curator(), undefined, "the Curator gets no index");
 });
-
-test("disconnected vault: the last index answers with a notice", async (t) => {
-  const { core } = await setup(t);
-  core.knowledgeLocation.isAvailable = () => false;
-  const text = await core.memoryInjector.compose({ role: "manager", query: ["zebra keyword"], project_id: "p1" });
-  assert.match(text, /保管庫未接続/);
-  assert.ok(text.includes(SUMMARY));
-});

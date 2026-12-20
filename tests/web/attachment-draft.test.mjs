@@ -15,31 +15,28 @@ const t = (key, params = {}) =>
 const limits = { max_bytes: 1000, max_files: 2 };
 const file = (name, size) => ({ name, size });
 
-test('a file over max_bytes is refused as too_large with the formatted limit in the reason', () => {
+test('a file over max_bytes is too_large with the formatted limit in the reason; files beyond max_files are too_many', () => {
   const { accepted, rejected } = draft.checkFiles([file('big.mov', 1001), file('ok.txt', 1000)], limits, 0);
   assert.deepEqual(accepted.map((f) => f.name), ['ok.txt']);
   assert.equal(rejected[0].reason, 'too_large');
   const text = draft.rejectionMessage(rejected[0], limits, t);
   assert.ok(text.includes('big.mov') && text.includes(draft.formatBytes(1000)));
+
+  // files beyond max_files are too_many; the ones within the limit are kept
+  const many = draft.checkFiles([file('a', 1), file('b', 1), file('c', 1)], limits, 1);
+  assert.deepEqual(many.accepted.map((f) => f.name), ['a']);
+  assert.deepEqual(many.rejected.map((r) => [r.file.name, r.reason]), [['b', 'too_many'], ['c', 'too_many']]);
+  assert.ok(draft.rejectionMessage(many.rejected[0], limits, t).includes('2'));
 });
 
-test('files beyond max_files are too_many; the ones within the limit are kept', () => {
-  const { accepted, rejected } = draft.checkFiles([file('a', 1), file('b', 1), file('c', 1)], limits, 1);
-  assert.deepEqual(accepted.map((f) => f.name), ['a']);
-  assert.deepEqual(rejected.map((r) => [r.file.name, r.reason]), [['b', 'too_many'], ['c', 'too_many']]);
-  assert.ok(draft.rejectionMessage(rejected[0], limits, t).includes('2'));
-});
-
-test('canSend allows text only, files only and both, and blocks when both are empty', () => {
+test('canSend allows text only, files only and both, blocks when both are empty, while sending, uploading or failed, and allows quarantined only', () => {
   const ready = [{ id: '1', status: 'ready' }];
   assert.equal(draft.canSend({ hasBody: true, items: [], sending: false }), true);
   assert.equal(draft.canSend({ hasBody: false, items: ready, sending: false }), true);
   assert.equal(draft.canSend({ hasBody: true, items: ready, sending: false }), true);
   assert.equal(draft.canSend({ hasBody: false, items: [], sending: false }), false);
   assert.equal(draft.canSend({ hasBody: true, items: ready, sending: true }), false);
-});
-
-test('canSend is false while an item is uploading or failed, true for quarantined only', () => {
+  // false while an item is uploading or failed, true for quarantined only
   assert.equal(draft.canSend({ hasBody: true, items: [{ status: 'uploading' }], sending: false }), false);
   assert.equal(draft.canSend({ hasBody: true, items: [{ status: 'failed' }], sending: false }), false);
   assert.equal(draft.canSend({ hasBody: false, items: [{ status: 'quarantined' }], sending: false }), true);

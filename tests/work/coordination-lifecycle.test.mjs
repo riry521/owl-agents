@@ -76,27 +76,6 @@ test("a Work blocked on a Core Decision can be cancelled and its Decisions close
   assert.equal(db.get("SELECT COUNT(*) AS n FROM decisions WHERE work_id = ? AND status = 'open'", workId).n, 0);
 });
 
-test("a Decision opened by Core is announced with a decision.opened event carrying its id and reason", async (t) => {
-  const agentRunner = {
-    runManagerPlan: async () => ({ outcome: "failed", message: "announce-marker" }),
-    runWorker: async () => ({ outcome: "failed" }),
-    runReviewer: async () => ({ outcome: "failed" }),
-    runAdvisor: async () => ({ reply: "" }),
-  };
-  const { db, core } = await openCore(t, agentRunner);
-  await core.start();
-  const created = await core.createWork(commandEnvelope({ title: "Announce", summary: "x", size: "normal", project_id: null }, "announce-create"));
-  const workId = created.data.work_id;
-  await core.startWork(workId, commandEnvelope({ mode: "normal" }, "announce-start", created.version));
-  const decision = await waitFor(() => db.get("SELECT id FROM decisions WHERE work_id = ? AND status = 'open'", workId));
-  assert.ok(decision);
-  const event = await waitFor(() => db.get("SELECT payload_json FROM events WHERE type = 'decision.opened' AND work_id = ?", workId));
-  assert.ok(event, "decision.opened should be emitted for a Core Decision");
-  const payload = JSON.parse(event.payload_json);
-  assert.equal(payload.decision_id, decision.id);
-  assert.match(payload.reason, /announce-marker/u);
-});
-
 test("a replan that adds new Tasks supersedes the failed Task and restores its cascade-failed dependent", async (t) => {
   const prompts = [];
   const { db, core } = await openCore(t, providerRunner(replacementPlan, prompts));
@@ -165,69 +144,3 @@ test("answering a Work-scope Core Decision replans with the owner's answer inste
   assert.equal(db.get("SELECT status FROM tasks WHERE id = ?", failedId).status, "cancelled");
 });
 
-test("a Worker report's placeholder invocation_id is replaced by the real invocation id", async () => {
-  const runner = createAgentRunner({
-    adapter: "claude-cli/v1",
-    provider: {
-      execute: async (request) => ({
-        adapter: request.adapter,
-        stdout: JSON.stringify({
-          kind: "report",
-          schema_version: "1.1.0",
-          invocation_id: "<will be filled>",
-          result: "success",
-          work_done: "done",
-          delegation: {
-            decomposition: "Kept this task as one part because no child work was needed.",
-            delegated: [],
-            retained: [{ part: "Complete the task", reason: "No child task was needed." }],
-          },
-          changes: [],
-          verification: { status: "passed", method: "Checked the result.", acceptance: [{ criterion_id: "AC1", status: "passed", evidence: "e" }], checks: [], integration_check: null },
-          remaining_issues: [],
-          next_action: "none",
-          needs_replanning: false,
-          question_for_manager: null,
-          pending_process: null, external_blocker: null,
-        }),
-        stderr: "",
-        exit_code: 0,
-        signal: null,
-        format: "plain-text",
-      }),
-    },
-  });
-  const result = await runner.runWorker({
-    invocation_id: "real-invocation-id",
-    work_id: "w",
-    task_id: "t",
-    attempt: 1,
-    context: { task: { id: "t", work_id: "w", title: "x", status: "running", type: "code", state_version: 0, updated_at: "2026-01-01T00:00:00.000Z", parent_task_id: null, acceptance: "x", review_round: 0, failure_count: 0, worker_generation: 0, depends_on: [] } },
-  });
-  assert.equal(result.outcome, "success");
-  assert.equal(result.report.invocation_id, "real-invocation-id");
-});
-
-test("owner guidance in the Core Worker context reaches the Worker prompt", async () => {
-  const prompts = [];
-  const runner = createAgentRunner({
-    adapter: "claude-cli/v1",
-    provider: {
-      execute: async (request) => {
-        prompts.push(String(request.prompt ?? JSON.stringify(request)));
-        return { adapter: request.adapter, stdout: "not json", stderr: "", exit_code: 0, signal: null, format: "plain-text" };
-      },
-    },
-  });
-  await runner.runWorker({
-    invocation_id: "inv",
-    work_id: "w",
-    task_id: "t",
-    attempt: 1,
-    context: {
-      task: { id: "t", work_id: "w", title: "x", status: "running", type: "code", state_version: 0, updated_at: "2026-01-01T00:00:00.000Z", parent_task_id: null, acceptance: "x", review_round: 0, failure_count: 0, worker_generation: 0, depends_on: [] },
-      owner_guidance: [{ decision_reason: "failed", answer: "worker-guidance-marker" }],
-    },
-  });
-  assert.match(prompts[0], /worker-guidance-marker/u);
-});

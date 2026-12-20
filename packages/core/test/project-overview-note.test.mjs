@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
 import { Core, KnowledgeNotes, ProjectOverviewService } from "../dist/index.js";
-import { createUlid, openDatabase } from "../../db/dist/index.js";
+import { openDatabase } from "../../db/dist/index.js";
 
 const migrations = join(dirname(fileURLToPath(import.meta.url)), "../../db/migrations");
 const agentRunner = {
@@ -66,7 +66,7 @@ async function vaultText(dir) {
 test("createProject creates one Japanese overview note without reading secret files", async (t) => {
   const reader = stubReader();
   const { core, root } = await setup(t, reader);
-  const project = (await register(core, root, "demo")).data;
+  await register(core, root, "demo");
   await core.stop({ force: true });
 
   assert.deepEqual(await overviews(root), [], "no fixed note is written");

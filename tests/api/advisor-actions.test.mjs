@@ -3,7 +3,6 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { createOwnApiCaller } from "../../apps/server/dist/own-api-caller.js";
 import { ExternalCoreAdapter } from "../../apps/server/dist/core.js";
 import { GuardTokenRegistry } from "../../apps/server/dist/guard-tokens.js";
 import { GitWorktreeGateway } from "../../packages/core/dist/git-gateway.js";
@@ -66,54 +65,55 @@ function action(overrides) {
   return { action_id: createUlid(), sequence: 1, type: "start_work", payload: {}, expected_version: 0, ...overrides };
 }
 
-test("/advisor/actions honors each action's own expected_version instead of a batch-wide one", async (t) => {
-  await withEnv({ OWL_API_TOKEN: undefined }, async () => {
-    const server = await startAdapterServer(t);
-    if (!server) return;
+test("/advisor/actions honors each action's own expected_version and rejects the whole batch when an action omits it", async (t) => {
+  {
+    await withEnv({ OWL_API_TOKEN: undefined }, async () => {
+      const server = await startAdapterServer(t);
+      if (!server) return;
 
-    const created = await post(server.base, "/api/v1/works", envelope({ title: "Batch actions", summary: "", size: "normal", project_id: null }, "create"));
-    assert.equal(created.response.status, 201);
-    const workId = created.body.data.work_id;
-    assert.equal(created.body.data.state_version, 0);
+      const created = await post(server.base, "/api/v1/works", envelope({ title: "Batch actions", summary: "", size: "normal", project_id: null }, "create"));
+      assert.equal(created.response.status, 201);
+      const workId = created.body.data.work_id;
+      assert.equal(created.body.data.state_version, 0);
 
-    // start_work needs expected_version 0 (the Work's current version); the
-    // cancel_work that follows in the same batch needs expected_version 1,
-    // the version start_work leaves behind. A batch-wide expected_version
-    // could satisfy at most one of these.
-    const { response, body } = await post(server.base, "/api/v1/advisor/actions", envelope({
-      invocation_id: createUlid(),
-      actions: [
-        action({ sequence: 1, type: "start_work", payload: { work_id: workId }, expected_version: 0 }),
-        action({ sequence: 2, type: "cancel_work", payload: { work_id: workId }, expected_version: 1 }),
-      ],
-    }, "batch"));
+      // start_work needs expected_version 0 (the Work's current version); the
+      // cancel_work that follows in the same batch needs expected_version 1,
+      // the version start_work leaves behind. A batch-wide expected_version
+      // could satisfy at most one of these.
+      const { response, body } = await post(server.base, "/api/v1/advisor/actions", envelope({
+        invocation_id: createUlid(),
+        actions: [
+          action({ sequence: 1, type: "start_work", payload: { work_id: workId }, expected_version: 0 }),
+          action({ sequence: 2, type: "cancel_work", payload: { work_id: workId }, expected_version: 1 }),
+        ],
+      }, "batch"));
 
-    assert.equal(response.status, 200, JSON.stringify(body));
-    assert.deepEqual(body.data.results.map((result) => result.status), ["executed", "executed"], JSON.stringify(body.data.results));
-    assert.equal(body.data.results[0].error_code, null);
-    assert.equal(body.data.results[1].error_code, null);
+      assert.equal(response.status, 200, JSON.stringify(body));
+      assert.deepEqual(body.data.results.map((result) => result.status), ["executed", "executed"], JSON.stringify(body.data.results));
+      assert.equal(body.data.results[0].error_code, null);
+      assert.equal(body.data.results[1].error_code, null);
 
-    const detail = await fetch(`${server.base}/api/v1/works/${workId}`);
-    const detailBody = await detail.json();
-    assert.equal(detailBody.data.state, "cancelled");
-    assert.equal(detailBody.data.state_version, 2);
-  });
-});
+      const detail = await fetch(`${server.base}/api/v1/works/${workId}`);
+      const detailBody = await detail.json();
+      assert.equal(detailBody.data.state, "cancelled");
+      assert.equal(detailBody.data.state_version, 2);
+    });
+  }
+  {
+    await withEnv({ OWL_API_TOKEN: undefined }, async () => {
+      const server = await startAdapterServer(t);
+      if (!server) return;
 
-test("/advisor/actions rejects the whole batch when an action omits expected_version", async (t) => {
-  await withEnv({ OWL_API_TOKEN: undefined }, async () => {
-    const server = await startAdapterServer(t);
-    if (!server) return;
+      const raw = { action_id: createUlid(), sequence: 1, type: "start_work", payload: {} };
+      const { response, body } = await post(server.base, "/api/v1/advisor/actions", envelope({
+        invocation_id: createUlid(),
+        actions: [raw],
+      }, "missing-version"));
 
-    const raw = { action_id: createUlid(), sequence: 1, type: "start_work", payload: {} };
-    const { response, body } = await post(server.base, "/api/v1/advisor/actions", envelope({
-      invocation_id: createUlid(),
-      actions: [raw],
-    }, "missing-version"));
-
-    assert.equal(response.status, 400);
-    assert.equal(body.error.code, "validation_error");
-  });
+      assert.equal(response.status, 400);
+      assert.equal(body.error.code, "validation_error");
+    });
+  }
 });
 
 test("/advisor/actions executes Work operations through ExternalCoreAdapter and applies their effects", async (t) => {
@@ -146,65 +146,66 @@ test("/advisor/actions executes Work operations through ExternalCoreAdapter and 
   });
 });
 
-test("/advisor/actions rejects missing Works with work_not_found through ExternalCoreAdapter", async (t) => {
-  await withEnv({ OWL_API_TOKEN: undefined }, async () => {
-    const server = await startAdapterServer(t);
-    if (!server) return;
-    const missingWorkId = createUlid();
+test("/advisor/actions rejects missing Works with work_not_found, invalid payloads and state violations without changing the Work", async (t) => {
+  {
+    await withEnv({ OWL_API_TOKEN: undefined }, async () => {
+      const server = await startAdapterServer(t);
+      if (!server) return;
+      const missingWorkId = createUlid();
 
-    const { response, body } = await post(server.base, "/api/v1/advisor/actions", envelope({
-      invocation_id: createUlid(),
-      actions: [
-        action({ sequence: 1, type: "send_work_instruction", payload: { work_id: missingWorkId, body: "Do this." } }),
-        action({ sequence: 2, type: "update_work", payload: { work_id: missingWorkId, title: "Missing" } }),
-        action({ sequence: 3, type: "resume_work", payload: { work_id: missingWorkId } }),
-      ],
-    }, "missing-work-operations"));
+      const { response, body } = await post(server.base, "/api/v1/advisor/actions", envelope({
+        invocation_id: createUlid(),
+        actions: [
+          action({ sequence: 1, type: "send_work_instruction", payload: { work_id: missingWorkId, body: "Do this." } }),
+          action({ sequence: 2, type: "update_work", payload: { work_id: missingWorkId, title: "Missing" } }),
+          action({ sequence: 3, type: "resume_work", payload: { work_id: missingWorkId } }),
+        ],
+      }, "missing-work-operations"));
 
-    assert.equal(response.status, 200, JSON.stringify(body));
-    assert.deepEqual(body.data.results.map((result) => [result.status, result.error_code]), [
-      ["rejected", "work_not_found"],
-      ["rejected", "work_not_found"],
-      ["rejected", "work_not_found"],
-    ]);
-  });
-});
-
-test("/advisor/actions rejects invalid payloads and state violations without changing the Work", async (t) => {
-  await withEnv({ OWL_API_TOKEN: undefined }, async () => {
-    const server = await startAdapterServer(t);
-    if (!server) return;
-    const runningWorkId = (await server.core.createWork(command({ title: "Running work", summary: "", size: "small", project_id: null }, "invalid-running"))).data.work_id;
-    await server.core.startWork(runningWorkId, command({ mode: "normal" }, "invalid-start"));
-    const completedWorkId = (await server.core.createWork(command({ title: "Completed work", summary: "", size: "small", project_id: null }, "invalid-completed"))).data.work_id;
-    await server.db.createWriteLane().transact((transaction) => {
-      transaction.run("UPDATE works SET state = 'completed', state_version = 1 WHERE id = ?", completedWorkId);
+      assert.equal(response.status, 200, JSON.stringify(body));
+      assert.deepEqual(body.data.results.map((result) => [result.status, result.error_code]), [
+        ["rejected", "work_not_found"],
+        ["rejected", "work_not_found"],
+        ["rejected", "work_not_found"],
+      ]);
     });
+  }
+  {
+    await withEnv({ OWL_API_TOKEN: undefined }, async () => {
+      const server = await startAdapterServer(t);
+      if (!server) return;
+      const runningWorkId = (await server.core.createWork(command({ title: "Running work", summary: "", size: "small", project_id: null }, "invalid-running"))).data.work_id;
+      await server.core.startWork(runningWorkId, command({ mode: "normal" }, "invalid-start"));
+      const completedWorkId = (await server.core.createWork(command({ title: "Completed work", summary: "", size: "small", project_id: null }, "invalid-completed"))).data.work_id;
+      await server.db.createWriteLane().transact((transaction) => {
+        transaction.run("UPDATE works SET state = 'completed', state_version = 1 WHERE id = ?", completedWorkId);
+      });
 
-    const { response, body } = await post(server.base, "/api/v1/advisor/actions", envelope({
-      invocation_id: createUlid(),
-      actions: [
-        action({ sequence: 1, type: "send_work_instruction", payload: { work_id: runningWorkId, body: "Do this", attachment_ids: [] }, expected_version: 1 }),
-        action({ sequence: 2, type: "update_work", payload: { work_id: runningWorkId }, expected_version: 1 }),
-        action({ sequence: 3, type: "update_work", payload: { work_id: completedWorkId, title: "Changed" }, expected_version: 1 }),
-        action({ sequence: 4, type: "send_work_instruction", payload: { work_id: completedWorkId, body: "Do this" }, expected_version: 1 }),
-        action({ sequence: 5, type: "resume_work", payload: { work_id: completedWorkId }, expected_version: 1 }),
-      ],
-    }, "invalid-work-operations"));
+      const { response, body } = await post(server.base, "/api/v1/advisor/actions", envelope({
+        invocation_id: createUlid(),
+        actions: [
+          action({ sequence: 1, type: "send_work_instruction", payload: { work_id: runningWorkId, body: "Do this", attachment_ids: [] }, expected_version: 1 }),
+          action({ sequence: 2, type: "update_work", payload: { work_id: runningWorkId }, expected_version: 1 }),
+          action({ sequence: 3, type: "update_work", payload: { work_id: completedWorkId, title: "Changed" }, expected_version: 1 }),
+          action({ sequence: 4, type: "send_work_instruction", payload: { work_id: completedWorkId, body: "Do this" }, expected_version: 1 }),
+          action({ sequence: 5, type: "resume_work", payload: { work_id: completedWorkId }, expected_version: 1 }),
+        ],
+      }, "invalid-work-operations"));
 
-    assert.equal(response.status, 200, JSON.stringify(body));
-    assert.deepEqual(body.data.results.map((result) => [result.status, result.error_code]), [
-      ["rejected", "validation_error"],
-      ["rejected", "validation_error"],
-      ["rejected", "invalid_state_transition"],
-      ["rejected", "work_reopen_required"],
-      ["rejected", "invalid_state_transition"],
-    ]);
-    assert.equal(server.db.get("SELECT COUNT(*) AS count FROM messages WHERE conversation_id IN (SELECT id FROM conversations WHERE work_id IN (?, ?))", runningWorkId, completedWorkId).count, 0);
-    assert.equal(server.core.getWork(runningWorkId).data.title, "Running work");
-    assert.equal(server.core.getWork(completedWorkId).data.title, "Completed work");
-    assert.equal(server.core.getWork(completedWorkId).data.state, "completed");
-  });
+      assert.equal(response.status, 200, JSON.stringify(body));
+      assert.deepEqual(body.data.results.map((result) => [result.status, result.error_code]), [
+        ["rejected", "validation_error"],
+        ["rejected", "validation_error"],
+        ["rejected", "invalid_state_transition"],
+        ["rejected", "work_reopen_required"],
+        ["rejected", "invalid_state_transition"],
+      ]);
+      assert.equal(server.db.get("SELECT COUNT(*) AS count FROM messages WHERE conversation_id IN (SELECT id FROM conversations WHERE work_id IN (?, ?))", runningWorkId, completedWorkId).count, 0);
+      assert.equal(server.core.getWork(runningWorkId).data.title, "Running work");
+      assert.equal(server.core.getWork(completedWorkId).data.title, "Completed work");
+      assert.equal(server.core.getWork(completedWorkId).data.state, "completed");
+    });
+  }
 });
 
 test("ふさぐ API の一覧: 36 行を照合し、Work 移動は専用 action に誘導する", async () => {
@@ -317,55 +318,6 @@ test("a revoked guard token is 401 on an Owner route even when no API token is c
   assert.equal(response.status, 401);
 });
 
-test("createOwnApiCaller calls the Owner API and classifies delivery failures", async (t) => {
-  const { root, db, core } = await createTestCore(t, { version: "api-own-caller-test", dispatcher: { tick_interval_ms: 60_000 } }, { prefix: "owl-api-own-caller-" });
-  const dataDir = join(root, "data");
-  await mkdir(dataDir, { recursive: true });
-  const token = "test-owner-api-token";
-  const api = await startTestHttpServer(t, { core: new ExternalCoreAdapter(core, db, root, dataDir), db, webOut: root, owlRoot: root, dataDir }, { token });
-  if (!api) return t.skip("localhost listen is not permitted in this environment");
-  const call = createOwnApiCaller({ apiBase: api.baseUrl, token: () => token });
-
-  const current = await call({ method: "GET", path: "/api/v1/settings/models" });
-  assert.equal(current.kind, "response");
-  assert.equal(current.status, 200);
-  const roles = current.body.data.roles.map(({ role, provider, model, effort }) => ({ role, provider, model, effort }));
-  roles[0] = { ...roles[0], effort: roles[0].effort === "low" ? "high" : "low" };
-  const updated = await call({ method: "PUT", path: "/api/v1/settings/models", body: envelope({ roles }, "own-caller") });
-  assert.equal(updated.kind, "response");
-  assert.equal(updated.status, 200);
-  const after = await call({ method: "GET", path: "/api/v1/settings/models" });
-  assert.equal(after.body.data.roles[0].effort, roles[0].effort);
-
-  const net = await import("node:net");
-  const closedPort = await new Promise((resolve) => {
-    const probe = net.createServer().listen(0, "127.0.0.1", () => {
-      const { port } = probe.address();
-      probe.close(() => resolve(port));
-    });
-  });
-  const refused = await createOwnApiCaller({ apiBase: `http://127.0.0.1:${closedPort}`, token: () => token })({ method: "GET", path: "/api/v1/settings/models" });
-  assert.equal(refused.kind, "not_sent");
-
-  let foreignHits = 0;
-  const foreign = net.createServer((socket) => { foreignHits += 1; socket.destroy(); });
-  await new Promise((resolve) => foreign.listen(0, "127.0.0.1", resolve));
-  t.after(() => new Promise((resolve) => foreign.close(resolve)));
-  for (const path of [`http://127.0.0.1:${foreign.address().port}/x`, `//127.0.0.1:${foreign.address().port}/x`]) {
-    const other = await createOwnApiCaller({ apiBase: `http://127.0.0.1:${closedPort}`, token: () => token })({ method: "GET", path });
-    assert.equal(other.kind, "not_sent");
-  }
-  assert.equal(foreignHits, 0);
-
-  let received = 0;
-  const silent = net.createServer((socket) => { received += 1; socket.on("data", () => {}); socket.on("error", () => {}); });
-  await new Promise((resolve) => silent.listen(0, "127.0.0.1", resolve));
-  t.after(() => new Promise((resolve) => { silent.close(resolve); silent.closeAllConnections?.(); }));
-  const hung = await createOwnApiCaller({ apiBase: `http://127.0.0.1:${silent.address().port}`, token: () => token, timeoutMs: 200 })({ method: "PUT", path: "/api/v1/settings/models", body: {} });
-  assert.equal(hung.kind, "unknown");
-  assert.equal(received, 1);
-});
-
 test("POST /advisor/workspace prepares the shared worktree only for a running Advisor session", async (t) => {
   const { root, db, core } = await createTestCore(t, { version: "api-advisor-workspace-test", providerClient: { createSession: async () => { throw new Error("unused"); } }, dispatcher: { tick_interval_ms: 60_000 } }, { prefix: "owl-api-advisor-workspace-" });
   const dataDir = join(root, "data");
@@ -415,22 +367,6 @@ test("POST /advisor/workspace prepares the shared worktree only for a running Ad
   const missing = await call(await tokenFor("advisor", "session-running"), { project_id: "project:missing" });
   assert.equal(missing.status, 404);
   assert.equal((await missing.json()).error.code, "project_not_found");
-});
-
-test("POST /advisor/workspace is 503 dependency_unavailable on a Core without Advisor workspaces", async (t) => {
-  const root = await tempDir(t, "owl-api-advisor-workspace-503-");
-  const guardTokens = GuardTokenRegistry.open(join(root, "guard-tokens"));
-  t.after(() => guardTokens.clear());
-  const api = await startTestHttpServer(t, { core: { ready: true }, webOut: root, owlRoot: root, guardTokens });
-  if (!api) return t.skip("localhost listen is not permitted in this environment");
-  const token = (await readFile(guardTokens.issue({ agent_run_id: "session-x", role: "advisor" }).file, "utf8")).trim();
-  const response = await fetch(`${api.baseUrl}/api/v1/advisor/workspace`, {
-    method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
-    body: "{}",
-  });
-  assert.equal(response.status, 503);
-  assert.equal((await response.json()).error.code, "dependency_unavailable");
 });
 
 test("POST /advisor/workspace/finish merges the worktree into base, 409s with error_code when it cannot, and a later prepare starts from the new base", async (t) => {

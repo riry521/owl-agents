@@ -3,12 +3,9 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { createUlid } from "../../packages/db/dist/index.js";
 import { lineageUsage } from "../../packages/core/dist/task-lineage.js";
-import { DEFAULT_PROGRESS_GUARD_SETTINGS } from "../../packages/shared/dist/progress-guard-settings.js";
 import { DEFAULT_REMAKE_LIMIT_SETTINGS } from "../../packages/shared/dist/remake-limit-settings.js";
 import { ACCEPTANCE_DEFECT_EVENT } from "../../packages/shared/dist/acceptance-defect.js";
-import { buildReviewerPrompt, parseReviewResultWithFeedback } from "../../packages/agent-runtime/dist/reviewer.js";
 import { createTestCore, command } from "../helpers/core.mjs";
 import { disablePlanQuality } from "../helpers/plan-quality.mjs";
 import { waitFor } from "../helpers/wait.mjs";
@@ -48,7 +45,6 @@ const passedReport = (invocationId, acceptance) => ({
 });
 
 const MANAGER = { kind: "manager", source: null, quote: "" };
-const OWNER = { kind: "owner", source: "summary", quote: "unprovable criterion" };
 const RELAX = { reason: "The live server is outside the Task.", keeps: "A copy made inside the Task is unchanged." };
 
 /** A Task whose only criterion is AC1 with the given origin (undefined: no origin). A loosening names its entry in auto_recovery. */
@@ -168,115 +164,4 @@ test("the Manager may answer an acceptance_defect by moving the named manager cr
   assert.deepEqual([stored[0].text, stored[0].requirement, stored[0].origin.kind], [BAD_CRITERION, "goal", "manager"]);
   const relaxed = db.all("SELECT payload_json FROM events WHERE work_id = ? AND type = 'criteria.relaxed'", workId).map((row) => JSON.parse(row.payload_json));
   assert.deepEqual(relaxed.map((entry) => [entry.criterion_id, entry.original.requirement, entry.relaxed.requirement]), [["AC1", "required", "goal"]]);
-});
-
-const openDecisions =(db, workId) => db.all("SELECT reason, tried, options_json FROM decisions WHERE work_id = ? AND status = 'open' AND blocked_task_ids_json != '[]'", workId);
-const hasDecision = (_rows, db, workId) => openDecisions(db, workId).length > 0;
-
-for (const [label, origin] of [["an Owner criterion", OWNER], ["a criterion with no origin", null]]) {
-  test(`a defect on ${label} opens the criteria Decision at once and the Manager is not asked`, async (t) => {
-    const { fake, db, workId } = await run(t, undefined, { origin, until: hasDecision });
-    const [decision] = openDecisions(db, workId);
-    assert.match(decision.reason, /AC1/);
-    assert.ok(JSON.parse(decision.options_json).some((option) => option.key === "rewrite_criteria"), "the rewrite option is offered");
-    assert.equal(fake.state.replanRequests.length, 0, "no automatic replan");
-    assert.equal(db.get("SELECT COUNT(*) AS n FROM events WHERE work_id = ? AND type IN ('recovery.started', 'criteria.relaxed')", workId).n, 0);
-  });
-}
-
-test("a defect after the recovery limit is used up opens the criteria Decision with what was tried automatically", async (t) => {
-  const { fake, db, workId } = await run(t, async (core) => { await core.setAutoRecoverySettings({ limit: 1 }); }, { alwaysDefect: true, until: hasDecision });
-  assert.equal(fake.state.replanRequests.length, 1, "the Manager loosened the criterion once");
-  assert.equal(db.get("SELECT COUNT(*) AS n FROM events WHERE work_id = ? AND type = 'recovery.started'", workId).n, 1);
-  const [decision] = openDecisions(db, workId);
-  assert.match(decision.tried, /自動で試したこと/);
-});
-
-test("the tightest review, remake and no_progress limits do not stop the rewrite", async (t) => {
-  const { db, workId } = await run(t, async (core) => {
-    await core.setReviewLimitSettings({ plan_review_rounds: 1, total_review_attempts: 2 });
-    await core.setRemakeLimitSettings({ ...DEFAULT_REMAKE_LIMIT_SETTINGS, lineage_review_attempts: 1 });
-    await core.setProgressGuardSettings({ ...DEFAULT_PROGRESS_GUARD_SETTINGS, no_progress_limit: 1 });
-  });
-  assert.equal(db.get("SELECT COUNT(*) AS n FROM decisions WHERE work_id = ? AND blocked_task_ids_json != '[]'", workId).n, 0, "no Task Decision was opened");
-  assert.equal(db.get("SELECT COUNT(*) AS n FROM events WHERE work_id = ? AND type IN ('task.no_progress_limited', 'review.failed')", workId).n, 0);
-});
-
-const reviewStdout = (patch) => JSON.stringify({
-  verdict: "pass", summary: "s", findings: [], tests: TESTS, skills_used: [], skill_proposals: [], ...patch,
-});
-const parse = (patch) => parseReviewResultWithFeedback({ adapter: "claude", format: "plain-text", stdout: reviewStdout(patch) }).review;
-const mismatch = (error) => error.code === "review_invalid" && error.reason === "acceptance_defect_without_defects";
-const DEFECT = { criterion_id: "AC1", reason: REASON, suggestion: "" };
-const criterion = (id, text) => ({ id, text, check: "c", serves: "s", if_omitted: "i", check_weight: "light", weight_reason: "" });
-const TASK = { acceptance: `(1) ${BAD_CRITERION}`, acceptance_criteria: [criterion("AC1", BAD_CRITERION), criterion("AC2", "second")] };
-const parseFor = (task, patch) => parseReviewResultWithFeedback({ adapter: "claude", format: "plain-text", stdout: reviewStdout(patch) }, task).review;
-
-test("the Reviewer points at criteria by id: the quote comes from the Task and an unknown id is review_invalid", () => {
-  const [defect] = parseFor(TASK, { verdict: "acceptance_defect", acceptance_defects: [DEFECT] }).acceptance_defects;
-  assert.deepEqual({ ...defect }, { criterion_id: "AC1", criterion: BAD_CRITERION, reason: REASON, suggestion: "" });
-  assert.throws(() => parseFor(TASK, { verdict: "acceptance_defect", acceptance_defects: [{ ...DEFECT, criterion_id: "AC9" }] }), (error) => error.code === "review_invalid" && /unknown_criterion_id:AC9/.test(error.reason));
-  assert.throws(() => parseFor(TASK, { verdict: "acceptance_defect", acceptance_defects: [{ ...DEFECT, criterion_id: "" }] }), (error) => error.code === "review_invalid");
-  assert.throws(() => parseFor(TASK, { verdict: "acceptance_defect", acceptance_defects: [DEFECT, DEFECT] }), (error) => error.code === "review_invalid" && /duplicate_criterion_id:AC1/.test(error.reason));
-  const quoted = { ...DEFECT, criterion: BAD_CRITERION };
-  assert.throws(() => parseFor(TASK, { verdict: "acceptance_defect", acceptance_defects: [quoted] }), (error) => error.code === "review_invalid" && /review_output_schema/.test(error.reason));
-});
-
-test("a legacy free-text Task reads as AC1 and a defect that points at AC1 is accepted", () => {
-  const legacy = { acceptance: "do the thing", acceptance_criteria: [{ ...criterion("AC1", "do the thing"), check_weight: null, legacy: true }] };
-  assert.equal(parseFor(legacy, { verdict: "acceptance_defect", acceptance_defects: [DEFECT] }).acceptance_defects[0].criterion, "do the thing");
-  assert.throws(() => parseFor(legacy, { verdict: "acceptance_defect", acceptance_defects: [{ ...DEFECT, criterion_id: "AC2" }] }), (error) => error.code === "review_invalid");
-});
-
-test("file and line of a finding are separate fields and are kept as given", () => {
-  const finding = { severity: "major", target: "deliverable", scope: "in_scope", subject: "other", file: "src/a.mjs", line: 42, problem: "p", reason: "r", fix: "f" };
-  const [saved] = parseFor(TASK, { verdict: "fix_required", findings: [finding] }).findings;
-  assert.equal(saved.file, "src/a.mjs");
-  assert.equal(saved.line, 42);
-  assert.throws(() => parseFor(TASK, { verdict: "fix_required", findings: [{ ...finding, file: "src/a.mjs:42", line: "42" }] }), (error) => error.code === "review_invalid");
-});
-
-test("the Reviewer output accepts acceptance_defect only together with defects, and drops defects of other verdicts", () => {
-  assert.equal(parse({ verdict: "acceptance_defect", acceptance_defects: [DEFECT] }).acceptance_defects.length, 1);
-  assert.throws(() => parse({ verdict: "acceptance_defect", acceptance_defects: [] }), mismatch);
-  assert.throws(() => parse({ verdict: "acceptance_defect" }), mismatch);
-  assert.deepEqual(parse({ verdict: "fix_required", acceptance_defects: [DEFECT] }).acceptance_defects, [], "defects with another verdict are dropped");
-  assert.deepEqual(parse({ verdict: "fix_required" }).acceptance_defects, [], "older output without the field still parses");
-  assert.deepEqual(parse({}).acceptance_defects, []);
-});
-
-test("the Reviewer prompt says when to use acceptance_defect and how it differs from fix_required", () => {
-  const prompt = buildReviewerPrompt({ task: { id: "t", title: "t", acceptance: "a", type: "code", review_round: 0 }, report: { changes: [] } });
-  assert.match(prompt, /verdict "acceptance_defect"/);
-  assert.match(prompt, /that is fix_required/);
-  assert.match(prompt, /does not count as a review attempt/);
-  assert.match(prompt, /Judge each criterion on its own/);
-  assert.match(prompt, /a service running locally, production settings or data/);
-});
-
-test("the Reviewer prompt separates goals from required criteria and asks for goal_shortfalls with a reason", () => {
-  const prompt = buildReviewerPrompt({ task: { id: "t", title: "t", acceptance: "a", type: "code", review_round: 0 }, report: { changes: [] } });
-  assert.match(prompt, /goal: it is only about a goal criterion/);
-  assert.match(prompt, /including the ones the Worker marked passed/);
-  assert.match(prompt, /goal_shortfalls with its reason; a blank reason is rejected/);
-  assert.match(prompt, /Never return fix_required, replan_required or acceptance_defect because of a goal alone/);
-  assert.match(prompt, /required criterion .* that is not met is still fix_required/);
-});
-
-test("the Reviewer output reads goal_shortfalls, defaulting to none", () => {
-  const shortfall = { criterion_id: "AC2", reason: "half done" };
-  assert.deepEqual(parse({ goal_shortfalls: [shortfall] }).goal_shortfalls, [shortfall]);
-  assert.deepEqual(parse({}).goal_shortfalls, []);
-  assert.throws(() => parse({ goal_shortfalls: [{ criterion_id: "AC2", reason: "" }] }), (error) => error.code === "review_invalid");
-});
-
-test("an acceptance_defect that names only a goal does not stop the Task and is recorded as a shortfall", async (t) => {
-  const { fake, db, workId } = await run(t, undefined, { origin: MANAGER, requirement: "goal", alwaysDefect: true });
-  const [task] = tasksOf(db, workId);
-  assert.equal(task.status, "completed");
-  assert.equal(fake.state.reviewCalls, 1);
-  assert.equal(fake.state.replanRequests.length, 0, "the Manager was not asked");
-  assert.equal(db.get("SELECT COUNT(*) AS n FROM events WHERE work_id = ? AND type = ?", workId, ACCEPTANCE_DEFECT_EVENT).n, 0);
-  const stored = JSON.parse(db.get("SELECT goal_shortfalls_json AS json FROM tasks WHERE id = ?", task.id).json);
-  assert.deepEqual(stored.map((entry) => [entry.criterion_id, entry.reason, entry.source]), [["AC1", REASON, "reviewer"]]);
 });

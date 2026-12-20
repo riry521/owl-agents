@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { AGY_EXECUTABLE_ENV, AGY_TOOL_NAMES, OPENCODE_API_KEY_ENV_ENV, OPENCODE_BASE_URL_ENV, harnessOfAdapter, reapProcessGroup } from "@owl/shared";
+import { AGY_EXECUTABLE_ENV, AGY_TOOL_NAMES, OPENCODE_API_KEY_ENV_ENV, OPENCODE_BASE_URL_ENV, createRunSandbox, harnessOfAdapter } from "@owl/shared";
 import { AgyLaunch } from "./agy-execute";
 import { AgySessionDriver } from "./agy-session-driver";
 import { parseAgyResult, type AgyConversationTotals } from "./agy-result";
@@ -54,6 +54,13 @@ interface ChildLike {
   on(event: string, listener: (...args: any[]) => void): ChildLike;
   once(event: string, listener: (...args: any[]) => void): ChildLike;
   kill(signal?: string): boolean;
+}
+
+/** True when `cwd` is Owl's own root or contains it: processes working there (Owl itself, other Works) must not be reaped by cwd. */
+function isSharedWithOwl(cwd: string, owlRoot: string | undefined): boolean {
+  if (owlRoot === undefined || owlRoot.length === 0) return true;
+  const root = resolve(owlRoot);
+  return root === cwd || root.startsWith(cwd.endsWith("/") ? cwd : `${cwd}/`);
 }
 
 function isAbsoluteExecutable(path: string): boolean {
@@ -362,16 +369,18 @@ export function createCliProvider(options: AgentRunnerOptions): ProviderClient {
           ? { ...executionEnv, ...agentUserInstructionEnv("codex", executionEnv) }
           : executionEnv;
         const processEnv = agy ? agy.env : guardLease ? { ...agentEnv, [GUARD_TOKEN_FILE_ENV]: guardLease.file } : agentEnv;
+        const sandbox = createRunSandbox(processEnv, { ownedCwd: isSharedWithOwl(workspaceCwd, request.env.OWL_ROOT ?? process.env.OWL_ROOT) ? undefined : workspaceCwd });
         let child: ChildLike;
         try {
           child = spawn(argv[0], argv.slice(1), {
             cwd: agy ? agy.cwd : workspaceCwd,
-            env: processEnv,
+            env: sandbox.env,
             shell: false,
             stdio: ["pipe", "pipe", "pipe"],
             detached: true,
           }) as unknown as ChildLike;
         } catch (cause) {
+          void sandbox.reap(undefined);
           throw providerFailed("spawn_call_failed", cause);
         }
         request.on_spawn?.(child.pid ?? 0);
@@ -402,7 +411,7 @@ export function createCliProvider(options: AgentRunnerOptions): ProviderClient {
             if (idleTimer !== undefined) clearTimeout(idleTimer);
             if (killTimer !== undefined) clearTimeout(killTimer);
             if (request.signal) request.signal.removeEventListener("abort", abort);
-            void reapProcessGroup(child.pid, { graceMs: options.reapGraceMs });
+            void sandbox.reap(child.pid, { graceMs: options.reapGraceMs });
             if (claudeStream) stdout = claudeStream.output();
             resolveResult({ stdout, stderr, code, signal, outputTooLarge: outputTooLarge || Buffer.byteLength(stderr) + (claudeStream ? claudeStream.retainedBytes() : Buffer.byteLength(stdout)) > MAX_CAPTURE_BYTES, timedOut, cancelled });
           };
@@ -413,7 +422,7 @@ export function createCliProvider(options: AgentRunnerOptions): ProviderClient {
             if (idleTimer !== undefined) clearTimeout(idleTimer);
             if (killTimer !== undefined) clearTimeout(killTimer);
             if (request.signal) request.signal.removeEventListener("abort", abort);
-            void reapProcessGroup(child.pid, { graceMs: options.reapGraceMs });
+            void sandbox.reap(child.pid, { graceMs: options.reapGraceMs });
             rejectResult(error);
           };
           const terminate = (): void => {
@@ -506,7 +515,7 @@ export function createCliProvider(options: AgentRunnerOptions): ProviderClient {
           if (agy) agy.start(child.stdin, () => killProcessGroup(child, "SIGKILL"));
           else child.stdin.end(request.prompt);
         } catch (cause) {
-          void reapProcessGroup(child.pid, { graceMs: options.reapGraceMs });
+          void sandbox.reap(child.pid, { graceMs: options.reapGraceMs });
           throw providerFailed("stdin_close_failed", cause);
         }
         const result = await resultPromise;

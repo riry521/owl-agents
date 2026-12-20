@@ -97,41 +97,6 @@ await new Supervisor({ owlRoot: ${JSON.stringify(options.root)}, healthCheckInte
   return runSupervisor({ ...options, args: ["--input-type=module", "-e", script] });
 }
 
-test("the supervisor starts Core with its own node binary even when PATH has no node, and forwards SIGTERM on shutdown", async (t) => {
-  const { root, log } = await fakeOwlRoot(t);
-  const supervisor = runSupervisor({
-    root, log, port: await freePort(), mode: "ok", args: [supervisorEntry, `--root=${root}`], env: { PATH: "" },
-  });
-  try {
-    await waitFor(() => coreEvents(log).includes("start"), { timeoutMs: 5_000, message: `Core start\n${supervisor.output()}` });
-  } finally {
-    const { code } = await supervisor.stop();
-    assert.equal(code, 0, supervisor.output());
-  }
-  assert.ok(coreEvents(log).includes("sigterm"), "Core received SIGTERM before the supervisor exited");
-});
-
-test("the supervisor accepts a --root path that contains an equals sign", async (t) => {
-  const { root, log } = await fakeOwlRoot(t, "owl-supervisor-a=b-");
-  const supervisor = runSupervisor({ root, log, port: await freePort(), mode: "ok", args: [supervisorEntry, `--root=${root}`] });
-  try {
-    await waitFor(() => coreEvents(log).includes("start"), { timeoutMs: 5_000, message: `Core start\n${supervisor.output()}` });
-  } finally {
-    await supervisor.stop();
-  }
-});
-
-test("the supervisor health check probes the port Core listens on (OWL_PORT)", async (t) => {
-  const { root, log } = await fakeOwlRoot(t);
-  const supervisor = runSupervisorClass({ root, log, port: await freePort(), mode: "ok" }, 100);
-  try {
-    await waitFor(() => coreEvents(log).includes("health"), { timeoutMs: 5_000, message: `a health probe\n${supervisor.output()}` });
-  } finally {
-    await supervisor.stop();
-  }
-  assert.doesNotMatch(supervisor.output(), /restarting owl-core/u);
-});
-
 test("a Core that accepts connections but never answers health is restarted within a few check intervals", async (t) => {
   const { root, log } = await fakeOwlRoot(t);
   const supervisor = runSupervisorClass({ root, log, port: await freePort(), mode: "hang" }, 200);

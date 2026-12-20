@@ -69,6 +69,9 @@ test('removeWorks hides ids immediately for delete/archive but not for unarchive
 
   await store.removeWorks([work('d')], 'unarchive');
   assert.equal(store.getSnapshot().hiddenIds.has('d'), false, 'unarchive never hides the card');
+
+  store.reveal('c');
+  assert.equal(store.getSnapshot().hiddenIds.has('c'), false, 'an archived work can be revealed once the board reflects it');
 });
 
 test('a delete archives an unarchived work first, then deletes; an archived work is only deleted', async () => {
@@ -97,6 +100,9 @@ test('a failed delete of an unarchived work takes it back out of the archive', a
   assert.deepEqual(api.calls, [['archive', 'a', 2], ['delete', 'a', 2], ['unarchive', 'a', 2]]);
   assert.equal(store.getSnapshot().hiddenIds.has('a'), false);
   assert.ok(store.getSnapshot().error);
+
+  store.dismissError();
+  assert.equal(store.getSnapshot().error, null);
 });
 
 test('a failed delete whose unarchive also fails reports both failures', async () => {
@@ -144,16 +150,6 @@ test('a mixed-success batch only un-hides the works that failed', async () => {
   assert.equal(store.getSnapshot().hiddenIds.has('good'), true);
   assert.equal(store.getSnapshot().hiddenIds.has('bad'), false);
   assert.ok(store.getSnapshot().error);
-});
-
-test('an archived work can be revealed again once the board reflects it', async () => {
-  const store = createWorkRemovalStore({ api: fakeApi() });
-
-  await store.removeWorks([work('a')], 'archive');
-  assert.equal(store.getSnapshot().hiddenIds.has('a'), true);
-
-  store.reveal('a');
-  assert.equal(store.getSnapshot().hiddenIds.has('a'), false);
 });
 
 test('cancelled delete confirmation leaves the Work visible and does not call the delete API', async () => {

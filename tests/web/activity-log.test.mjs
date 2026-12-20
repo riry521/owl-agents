@@ -99,7 +99,7 @@ function compileActivityLog() {
 
 const { default: ActivityLog, WorkPostMergeEvents, appendPostMergeEvents } = compileActivityLog();
 
-test("Activity Log titles a system alert by its kind and shows its message", () => {
+test("Activity Log titles a system alert by its kind, and falls back to a generic title for an unknown kind", () => {
   hookValues = [[{
     event_id: "event-1",
     type: "system.alert",
@@ -113,9 +113,7 @@ test("Activity Log titles a system alert by its kind and shows its message", () 
   assert.match(markup, /Branch cleanup failed/);
   assert.doesNotMatch(markup, /System alert/);
   assert.match(markup, /Could not remove worktree \/repo\/\.owl-workspaces\/work-123456: git worktree is busy\./);
-});
 
-test("Activity Log falls back to a generic title for an alert kind it does not know", () => {
   hookValues = [[{
     event_id: "event-2",
     type: "system.alert",
@@ -124,10 +122,10 @@ test("Activity Log falls back to a generic title for an alert kind it does not k
     created_at: new Date().toISOString(),
   }], ""];
 
-  const markup = renderToStaticMarkup(React.createElement(ActivityLog));
+  const unknown = renderToStaticMarkup(React.createElement(ActivityLog));
 
-  assert.match(markup, /System alert/);
-  assert.match(markup, /Something happened\./);
+  assert.match(unknown, /System alert/);
+  assert.match(unknown, /Something happened\./);
 });
 
 test("Activity Log labels automatic push alerts and shows their reasons", () => {
@@ -203,10 +201,11 @@ test("Activity Log shows an agent event's model and effort instead of its provid
   assert.doesNotMatch(markup, /anthropic|openai|>claude<|>codex</);
 });
 
-test("Activity Log shows post-merge command queued and succeeded with a quoted command and seconds", () => {
+test("Activity Log shows post-merge command queued and succeeded with a quoted command and seconds, and a failed one's exit code and output tail", () => {
   hookValues = [[
     { event_id: "pm-q", type: "work.post_merge_command_queued", payload: { argv: ["pnpm", "build"] }, created_at: new Date().toISOString() },
     { event_id: "pm-ok", type: "work.post_merge_command_succeeded", payload: { argv: ["node", "-e", "a b"], exit_code: 0, duration_ms: 93512 }, created_at: new Date().toISOString() },
+    { event_id: "pm-ng", type: "system.alert", payload: { kind: "work_post_merge_command_failed", message: "Build failed.", exit_code: 2, stdout_tail: "out", stderr_tail: "TS2304 boom" }, created_at: new Date().toISOString() },
   ], ""];
 
   const markup = renderToStaticMarkup(React.createElement(ActivityLog));
@@ -216,15 +215,6 @@ test("Activity Log shows post-merge command queued and succeeded with a quoted c
   assert.match(markup, /activity\.workPostMergeSucceeded/);
   assert.match(markup, /pnpm build</);
   assert.ok(markup.includes("node -e &#x27;a b&#x27; · activity.durationSeconds(94)"));
-});
-
-test("Activity Log shows a failed post-merge command's exit code and output tail", () => {
-  hookValues = [[
-    { event_id: "pm-ng", type: "system.alert", payload: { kind: "work_post_merge_command_failed", message: "Build failed.", exit_code: 2, stdout_tail: "out", stderr_tail: "TS2304 boom" }, created_at: new Date().toISOString() },
-  ], ""];
-
-  const markup = renderToStaticMarkup(React.createElement(ActivityLog));
-
   assert.match(markup, /activity\.alertWorkPostMergeFailed/);
   assert.match(markup, /activity\.exitCode: 2/);
   assert.match(markup, /TS2304 boom/);

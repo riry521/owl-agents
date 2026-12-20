@@ -261,7 +261,7 @@ test("owl-api rejects unsafe paths and non-loopback bases without any request, a
   });
 });
 
-test("owl-api does not follow a 302 and reports a dropped connection as result unknown after one request", async (t) => {
+test("owl-api does not follow a 302 and reports a dropped connection or an unresponsive server as result unknown after one request", async (t) => {
   await withOwlApi(t, { handler: (_request, _req, res) => { res.statusCode = 302; res.setHeader("location", "http://127.0.0.1:1/x"); res.end(); } }, async ({ call, seen }) => {
     const response = await call({ method: "POST", api_path: "/api/v1/works", json_body: { payload: {} } });
     assert.equal(errorCodeOf(response), "owl_api_result_unknown");
@@ -273,31 +273,26 @@ test("owl-api does not follow a 302 and reports a dropped connection as result u
     assert.equal(errorCodeOf(response), "owl_api_result_unknown");
     assert.equal(seen.length, 1);
   });
-});
-
-test("owl-api strips the token from JSON and text responses", async (t) => {
-  await withOwlApi(t, { handler: (request, _req, res) => request.url.endsWith("/text") ? (res.end("echo api-token-xyz")) : reply(res, 200, { leak: "api-token-xyz" }) }, async ({ call, tokenValue }) => {
-    for (const api_path of ["/api/v1/json", "/api/v1/text"]) {
-      const response = await call({ method: "GET", api_path });
-      assert.equal(response.result.content[0].text.includes(tokenValue), false, api_path);
-      assert.match(response.result.content[0].text, /\[redacted\]/);
-    }
-  });
-});
-
-test("owl-api strips a token hidden behind JSON unicode escapes", async (t) => {
-  await withOwlApi(t, { handler: (_request, _req, res) => { res.setHeader("content-type", "application/json"); res.end('{"leak":"\\u0061pi-token-xyz"}'); } }, async ({ call, tokenValue }) => {
-    const response = await call({ method: "GET", api_path: "/api/v1/json" });
-    assert.equal(response.result.content[0].text.includes(tokenValue), false);
-    assert.match(response.result.content[0].text, /\[redacted\]/);
-  });
-});
-
-test("owl-api reports an unresponsive server as result unknown after one request", async (t) => {
   await withOwlApi(t, { handler: () => {}, env: { OWL_GUARD_API_TIMEOUT_MS: "300" } }, async ({ call, seen }) => {
     const response = await call({ method: "GET", api_path: "/api/v1/works" });
     assert.equal(errorCodeOf(response), "owl_api_result_unknown");
     assert.equal(seen.length, 1);
+  });
+});
+
+test("owl-api strips the token from JSON, text and unicode-escaped JSON responses", async (t) => {
+  await withOwlApi(t, {
+    handler: (request, _req, res) => {
+      if (request.url.endsWith("/text")) return res.end("echo api-token-xyz");
+      if (request.url.endsWith("/escaped")) { res.setHeader("content-type", "application/json"); return res.end('{"leak":"\\u0061pi-token-xyz"}'); }
+      return reply(res, 200, { leak: "api-token-xyz" });
+    },
+  }, async ({ call, tokenValue }) => {
+    for (const api_path of ["/api/v1/json", "/api/v1/text", "/api/v1/escaped"]) {
+      const response = await call({ method: "GET", api_path });
+      assert.equal(response.result.content[0].text.includes(tokenValue), false, api_path);
+      assert.match(response.result.content[0].text, /\[redacted\]/);
+    }
   });
 });
 

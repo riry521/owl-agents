@@ -15,7 +15,8 @@ export interface WorkAssuranceReview {
 export interface WorkAssuranceReviewerFix {
   readonly task_id: string;
   readonly agent_run_id: string;
-  readonly review_round: number;
+  /** null when the event predates the round field. */
+  readonly review_round: number | null;
   readonly recorded_at: string;
   readonly restore_failed: boolean;
   readonly outcome: "applied" | "over_limit" | "tests_failed" | "not_allowed";
@@ -50,7 +51,7 @@ const FIX_OUTCOMES = ["applied", "over_limit", "tests_failed", "not_allowed"] as
 const isNum = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
 
 function readReviewerFix(
-  row: { type: string; task_id: string | null; agent_run_id: string | null; created_at: string; review_round: number | null },
+  row: { type: string; task_id: string | null; agent_run_id: string | null; created_at: string },
   payload: JsonObject,
 ): WorkAssuranceReviewerFix | null {
   const fix = payload.reviewer_fix;
@@ -70,7 +71,7 @@ function readReviewerFix(
   return {
     task_id: row.task_id,
     agent_run_id: row.agent_run_id ?? "",
-    review_round: row.review_round ?? 0,
+    review_round: typeof payload.review_round === "number" ? payload.review_round : null,
     recorded_at: row.created_at,
     restore_failed: row.type === "review.fix_restore_failed",
     outcome,
@@ -108,9 +109,9 @@ export function getWorkAssurance(db: CoreDatabase, workId: string): WorkAssuranc
       .filter((payload): payload is JsonObject => payload !== null);
   const verifications = events("work.integration_verification_completed");
   const reviewerFixes: WorkAssuranceReviewerFix[] = [];
-  for (const row of db.all<{ type: string; task_id: string | null; agent_run_id: string | null; created_at: string; payload_json: string; review_round: number | null }>(
-    `SELECT e.type, e.task_id, e.agent_run_id, e.created_at, e.payload_json, t.review_round
-     FROM events e LEFT JOIN tasks t ON t.id = e.task_id
+  for (const row of db.all<{ type: string; task_id: string | null; agent_run_id: string | null; created_at: string; payload_json: string }>(
+    `SELECT e.type, e.task_id, e.agent_run_id, e.created_at, e.payload_json
+     FROM events e
      WHERE e.work_id = ? AND e.type IN ('review.passed', 'review.failed', 'review.fix_restore_failed')
        AND json_valid(e.payload_json) AND json_type(e.payload_json, '$.reviewer_fix') = 'object'
      ORDER BY e.created_at, e.sequence`,

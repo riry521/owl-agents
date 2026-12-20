@@ -348,14 +348,16 @@ test("Codex reply is the final_answer item only, never the commentary", async (t
   assert.ok(streamed.includes("thinking..."), "commentary still streams as turn.delta");
 });
 
-test("Codex reply uses phases carried only by turn/completed items", async (t) => {
+test("Codex reply is hello for phases in turn/completed items and for deltas alone", async (t) => {
+{ // Codex reply uses phases carried only by turn/completed items
   const { completed } = await codexTurn(t, "phased-items-only");
   assert.equal(completed?.reply, "hello");
-});
+}
 
-test("Codex reply from deltas alone is the last item, per itemId", async (t) => {
+{ // Codex reply from deltas alone is the last item, per itemId
   const { completed } = await codexTurn(t, "phased-delta-only");
   assert.equal(completed?.reply, "hello");
+}
 });
 
 test("Codex turn with commentary but no final_answer fails", async (t) => {

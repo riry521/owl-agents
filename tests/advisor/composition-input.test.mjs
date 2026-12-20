@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { homedir } from "node:os";
@@ -20,7 +21,9 @@ try {
   esbuild = req("esbuild");
   pw = req("playwright-core");
 } catch {}
-const skip = esbuild ? false : "playwright-core / esbuild not available";
+const skipAll = esbuild ? false : "playwright-core / esbuild not available";
+// Browser binaries install separately from playwright-core; skip an engine whose binary is missing.
+const engineSkip = (engine) => skipAll || (existsSync(pw[engine].executablePath()) ? false : `${engine} executable not installed`);
 
 const stubApi = `
 export class ApiRequestError extends Error {}
@@ -46,7 +49,7 @@ export const postMessage = async (_id, body) => { (window.__posts ??= []).push(b
 let bundle;
 const browsers = {};
 before(async () => {
-  if (skip) return;
+  if (skipAll) return;
   const result = await esbuild.build({
     stdin: {
       contents: `import { createRoot } from 'react-dom/client';
@@ -133,6 +136,7 @@ const state = (page) => page.evaluate(() => {
 });
 
 for (const engine of ["chromium", "webkit"]) {
+  const skip = engineSkip(engine);
   test(`${engine} mobile keeps height and value unchanged mid-composition, resizes once on end, and sends the text intact`, { skip }, async () => {
     const page = await open(engine, true);
     const initial = await state(page);
@@ -183,7 +187,7 @@ for (const engine of ["chromium", "webkit"]) {
   });
 }
 
-test("typing re-renders neither AdvisorView nor the turns", { skip }, async () => {
+test("typing re-renders neither AdvisorView nor the turns", { skip: engineSkip("chromium") }, async () => {
   const page = await open("chromium", false);
   await page.waitForSelector(".turn");
   const counts = () => page.evaluate(() => [window.__bodyRenders, window.__turnRenders]);
@@ -196,7 +200,7 @@ test("typing re-renders neither AdvisorView nor the turns", { skip }, async () =
   await page.context().close();
 });
 
-test("keeps input enabled and empty while sending, and refocuses the textarea afterwards", { skip }, async () => {
+test("keeps input enabled and empty while sending, and refocuses the textarea afterwards", { skip: engineSkip("chromium") }, async () => {
   const page = await open("chromium", false);
   const ta = page.locator("textarea");
   const send = page.locator("button.advisor__send");

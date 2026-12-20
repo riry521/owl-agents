@@ -6,6 +6,7 @@ import {
   validateAutoRecoverySettings,
   type AutoRecoverySettings,
 } from "@owl/shared/auto-recovery-settings";
+import { criterionRequirement, readStoredAcceptanceCriteria, type CriterionRef } from "@owl/shared/acceptance-criteria";
 import { cancelWorkOption, option, type DecisionBrief } from "./decision-brief";
 import { finalAutoContinueLimit } from "./final-continue-limit";
 import { FALLBACK_BACKOFF_MINUTES } from "./provider-pause-controller";
@@ -102,6 +103,29 @@ export function autoRecoveryUsed(reader: LineageReader, kind: AutoRecoveryKind, 
     kind, target.kind, target.id, countingStart(reader, target),
   );
   return row?.used ?? 0;
+}
+
+/**
+ * criteria_too_strict recoveries of the Task's lineage plus those of the lineages that moved criteria into it:
+ * a fresh count per follow-up Task would let the repairs go on forever. A move older than the target's own
+ * counting start is left out, since the Owner has answered since.
+ */
+export function criteriaRecoveryUsed(reader: LineageReader, taskId: string): number {
+  const moves = reader.all<{ payload_json: string; sequence: number }>(
+    `SELECT payload_json, sequence FROM events
+      WHERE type = 'criteria.relaxed' AND work_id = (SELECT work_id FROM tasks WHERE id = ?) AND json_extract(payload_json, '$.moved_to') IS NOT NULL`,
+    taskId,
+  ).map((row) => {
+    const p = JSON.parse(row.payload_json) as { task_id: string; moved_to: { task_id: string }[] };
+    return { source: lineageRootOf(reader, p.task_id), targets: p.moved_to.map((ref) => lineageRootOf(reader, ref.task_id)), sequence: row.sequence };
+  });
+  const lineages = new Set([lineageRootOf(reader, taskId)]);
+  // A Set grows while it is walked, so a source's own sources are reached too, each lineage once.
+  for (const lineage of lineages) {
+    const start = countingStart(reader, { kind: "task", id: lineage });
+    for (const move of moves) if (move.targets.includes(lineage) && start <= move.sequence) lineages.add(move.source);
+  }
+  return [...lineages].reduce((sum, id) => sum + autoRecoveryUsed(reader, "criteria_too_strict", { kind: "task", id }), 0);
 }
 
 export interface AutoRecoveryAttempt {
@@ -284,7 +308,7 @@ export const AUTO_RECOVERY_TEXT: Readonly<Record<OwnerLanguage, {
     summary: (count) => `自動で ${count} 回試しました。直りませんでした。`,
     reasons: {
       design_decision: "設計の判断", irreversible_operation: "費用がかかる、または元に戻せない操作", uncommitted_changes: "未コミットの変更",
-      authentication_failed: "認証の失敗", harness_config: "Harness の設定の誤り", owner_criteria: "Owner が指定した受け入れ条件",
+      authentication_failed: "認証の失敗", harness_config: "Harness の設定の誤り", owner_criteria: "Owner の判断か作業が要る条件",
       recovery_disabled: "自動の復旧の回数が 0",
     },
     actions: {
@@ -293,7 +317,7 @@ export const AUTO_RECOVERY_TEXT: Readonly<Record<OwnerLanguage, {
       fresh_rerun: "新しい実行を始めました",
       replan_different_approach: "Manager に別のやり方で計画を立て直させました",
       repair_partial: "Manager に同じ途中報告の原因を調べさせ、Core が残りの条件を確かめました",
-      relax_criteria: "Manager が作った受け入れ条件を、確かめ方を残したまま緩めさせました",
+      relax_criteria: "Manager に、確かめられない受け入れ条件を直させました",
     },
   },
   en: {
@@ -305,7 +329,7 @@ export const AUTO_RECOVERY_TEXT: Readonly<Record<OwnerLanguage, {
     summary: (count) => `Tried automatically ${count} ${count === 1 ? "time" : "times"}. Not fixed.`,
     reasons: {
       design_decision: "a design decision", irreversible_operation: "a costly or irreversible operation", uncommitted_changes: "uncommitted changes",
-      authentication_failed: "an authentication failure", harness_config: "a Harness configuration error", owner_criteria: "acceptance criteria the Owner set",
+      authentication_failed: "an authentication failure", harness_config: "a Harness configuration error", owner_criteria: "criteria that need your decision or work",
       recovery_disabled: "automatic recovery is set to 0",
     },
     actions: {
@@ -314,7 +338,7 @@ export const AUTO_RECOVERY_TEXT: Readonly<Record<OwnerLanguage, {
       fresh_rerun: "Started a new run",
       replan_different_approach: "Asked the Manager to replan with a different approach",
       repair_partial: "Had the Manager look into the repeated partial report, and Core checked the open criteria",
-      relax_criteria: "Had the Manager loosen the criteria it wrote, keeping how they are checked",
+      relax_criteria: "Had the Manager repair the criteria that could not be verified",
     },
   },
 };
@@ -322,10 +346,10 @@ export const AUTO_RECOVERY_TEXT: Readonly<Record<OwnerLanguage, {
 const LINE_MAX = 200;
 const LINES_MAX = 10;
 
-/** One line of at most LINE_MAX characters; the rest is cut and marked with "…". */
-function oneLine(value: string): string {
+/** One line of at most max characters; the rest is cut and marked with "…". */
+function oneLine(value: string, max: number = LINE_MAX): string {
   const line = value.replace(/\s+/gu, " ").trim().replace(/[。.]$/u, "");
-  return line.length > LINE_MAX ? `${line.slice(0, LINE_MAX - 1)}…` : line;
+  return line.length > max ? `${line.slice(0, max - 1)}…` : line;
 }
 
 // shared の firstLine は最初の行を返す。ここは空でない最初の行を返すので別に持つ。
@@ -373,7 +397,7 @@ const AUTO_RECOVERY_INSTRUCTIONS: Readonly<Record<AutoRecoveryKind, string>> = {
   budget_exhausted: "Core is retrying after the remake or review budget ran out. Use a different approach from the one in previous_failure; the same approach is rejected.",
   plan_quality_rejected: "Core is retrying after the plan failed the quality check. Fix the problems named in previous_failure.",
   provider_transient: "Core is retrying after a temporary provider error. Continue the Task; nothing in your work is wrong.",
-  criteria_too_strict: "Core is retrying after an acceptance criterion was judged too strict. Follow relaxed_criteria; criteria the Owner set are not relaxed.",
+  criteria_too_strict: "Core is retrying after an acceptance criterion could not be verified inside its Task. Follow relaxed_criteria and the Task's current criteria. What the Owner asked for is not reduced: only how, when and in which Task it is checked may change.",
   partial_repeated: "Core is retrying after the same partial report came twice. Use check_results and do not repeat the report; finish the open points or explain what blocks them.",
 };
 
@@ -464,10 +488,10 @@ export const REWRITE_CRITERIA_OPTION_KEY = "rewrite_criteria";
 
 export interface CriteriaDecisionInput {
   readonly taskTitle: string;
-  /** owner: the criteria are the Owner's (or have no origin) so Core did not loosen them; exhausted: the automatic loosening used up its limit. */
-  readonly variant: "owner" | "exhausted";
+  /** not_tried: automatic repair is set to 0; exhausted: it used up its limit; owner_needed: the Manager found only the Owner can settle it. */
+  readonly variant: "not_tried" | "exhausted" | "owner_needed";
   /** The criteria the Worker or Reviewer could not verify. */
-  readonly defects: readonly { readonly criterion_id: string; readonly criterion: string; readonly reason: string }[];
+  readonly defects: readonly { readonly criterion_id: string; readonly criterion: string; readonly reason: string; readonly detail?: string }[];
   /** The Owner's own sentence behind each criterion, when the criterion has one. */
   readonly quotes?: Readonly<Record<string, string>>;
 }
@@ -477,49 +501,57 @@ const CRITERIA_BRIEF_TEXT: Readonly<Record<OwnerLanguage, {
   readonly question: (title: string) => string;
   readonly currentState: string;
   readonly tried: (variant: CriteriaDecisionInput["variant"]) => string;
-  readonly defect: (id: string, text: string, reason: string, quote: string | null) => string;
+  readonly defect: (id: string, text: string, reason: string, quote: string | null, detail: string | null) => string;
   readonly rewrite: { readonly label: string; readonly description: string };
   readonly retry: { readonly label: string; readonly description: string };
   readonly instruction: string;
 }>> = {
   ja: {
-    reason: (variant, title, ids) => variant === "owner"
-      ? `Owner が指定した受け入れ条件 ${ids} を、Task「${title}」の中では確かめられません。`
-      : `受け入れ条件 ${ids} を自動で緩めても、Task「${title}」の中では確かめられません。`,
+    reason: (variant, title, ids) => ({
+      not_tried: `受け入れ条件 ${ids} を、Task「${title}」の中では確かめられません。`,
+      exhausted: `受け入れ条件 ${ids} は、自動で直しても Task「${title}」の中で確かめられませんでした。`,
+      owner_needed: `受け入れ条件 ${ids} を Task「${title}」で扱うには、Owner の判断か作業が要ります。`,
+    })[variant],
     question: (title) => `Task「${title}」の受け入れ条件をどうしますか。`,
     currentState: "Task は止まっています。確かめられない条件が残っています。",
-    tried: (variant) => variant === "owner"
-      ? "条件は変えていません。Owner が指定した条件は、自動では変えません。"
-      : "Manager が作った条件を緩める直しを繰り返しました。",
-    defect: (id, text, reason, quote) => [`${id}: ${text}`, ...(quote ? [`  Owner の言葉: ${quote}`] : []), `  確かめられない理由: ${reason}`].join("\n"),
+    tried: (variant) => ({
+      not_tried: "条件は変えていません。",
+      exhausted: "確かめ方や確かめる順番を直すことを繰り返しました。",
+      owner_needed: "条件は変えていません。Manager が、Owner に聞く必要があると判断しました。",
+    })[variant],
+    defect: (id, text, reason, quote, detail) => [`${id}: ${text}`, ...(quote ? [`  Owner の言葉: ${quote}`] : []), `  確かめられない理由: ${reason}`, ...(detail ? [`  決めてほしいこと: ${detail}`] : [])].join("\n"),
     rewrite: { label: "条件を書き直す（答えの文を Manager に渡します）", description: "下に書いた答えを Manager に渡し、Task の中で確かめられる条件に書き直させます。" },
     retry: { label: "このままもう一度試す", description: "条件を変えずに、同じ Task をもう一度実行します。" },
     instruction: "The Owner chose to rewrite the acceptance criteria that cannot be verified inside the Task. Rewrite each so it can be proven inside the Task and keeps what the Owner asked for; follow the Owner's words.",
   },
   en: {
-    reason: (variant, title, ids) => variant === "owner"
-      ? `Acceptance criteria ${ids} set by the Owner cannot be verified inside Task "${title}".`
-      : `Acceptance criteria ${ids} still cannot be verified inside Task "${title}" after Core loosened them automatically.`,
+    reason: (variant, title, ids) => ({
+      not_tried: `Acceptance criteria ${ids} cannot be verified inside Task "${title}".`,
+      exhausted: `Acceptance criteria ${ids} still cannot be verified inside Task "${title}" after automatic repair.`,
+      owner_needed: `Acceptance criteria ${ids} of Task "${title}" need your decision or work.`,
+    })[variant],
     question: (title) => `What should happen to the acceptance criteria of Task "${title}"?`,
     currentState: "The Task is stopped. Some criteria still cannot be verified.",
-    tried: (variant) => variant === "owner"
-      ? "The criteria were not changed. Core never changes criteria the Owner set."
-      : "The Manager was asked to loosen the criteria it wrote, repeatedly.",
-    defect: (id, text, reason, quote) => [`${id}: ${text}`, ...(quote ? [`  Owner's words: ${quote}`] : []), `  Why it cannot be verified: ${reason}`].join("\n"),
+    tried: (variant) => ({
+      not_tried: "The criteria were not changed.",
+      exhausted: "How and when the criteria are checked was repaired repeatedly.",
+      owner_needed: "The criteria were not changed. The Manager judged that you have to be asked.",
+    })[variant],
+    defect: (id, text, reason, quote, detail) => [`${id}: ${text}`, ...(quote ? [`  Owner's words: ${quote}`] : []), `  Why it cannot be verified: ${reason}`, ...(detail ? [`  What you decide: ${detail}`] : [])].join("\n"),
     rewrite: { label: "Rewrite the criteria (your answer goes to the Manager)", description: "Sends your answer below to the Manager, who rewrites the criteria so they can be verified inside the Task." },
     retry: { label: "Try again as it is", description: "Runs the same Task again without changing its criteria." },
     instruction: "The Owner chose to rewrite the acceptance criteria that cannot be verified inside the Task. Rewrite each so it can be proven inside the Task and keeps what the Owner asked for; follow the Owner's words.",
   },
 };
 
-/** The Decision for a criteria defect Core does not fix by itself: an Owner (or origin-less) criterion, or the loosening limit used up. */
+/** The Decision for a criteria defect Core does not fix by itself: repair off or used up, or one only the Owner can settle. */
 export function criteriaDecisionBrief(input: CriteriaDecisionInput, language: OwnerLanguage): DecisionBrief {
   const t = CRITERIA_BRIEF_TEXT[language];
   const ids = [...new Set(input.defects.map((defect) => defect.criterion_id).filter((id) => id !== ""))].join(", ") || "-";
   return {
     reason: t.reason(input.variant, input.taskTitle, ids),
     question: t.question(input.taskTitle),
-    current_state: [t.currentState, ...input.defects.map((defect) => t.defect(defect.criterion_id || "-", defect.criterion, defect.reason, input.quotes?.[defect.criterion_id] ?? null))].join("\n"),
+    current_state: [t.currentState, ...input.defects.map((defect) => t.defect(defect.criterion_id || "-", defect.criterion, defect.reason, input.quotes?.[defect.criterion_id] ?? null, defect.detail ?? null))].join("\n"),
     tried: t.tried(input.variant),
     options: [
       { ...option(REWRITE_CRITERIA_OPTION_KEY, t.rewrite), instruction: t.instruction },
@@ -649,31 +681,118 @@ export function activeAutoRecoveries(reader: LineageReader, workId: string, now:
   return active;
 }
 
-/** Every criteria.relaxed record of the Work, oldest first, with the Task title. */
-export function criteriaRelaxationsOfWork(reader: LineageReader, workId: string): JsonObject[] {
+type CriteriaRecord = { readonly p: Record<string, unknown>; readonly at: string };
+
+function criteriaRecords(reader: LineageReader, workId: string): CriteriaRecord[] {
   return reader
     .all<{ payload_json: string; created_at: string }>(
       "SELECT payload_json, created_at FROM events WHERE type = 'criteria.relaxed' AND work_id = ? ORDER BY sequence ASC",
       workId,
     )
-    .map((row) => {
-      const p = JSON.parse(row.payload_json) as Record<string, unknown>;
-      const taskId = String(p.task_id);
-      const detail = (value: unknown): JsonObject => {
-        const d = (value ?? {}) as Record<string, unknown>;
-        return { text: String(d.text ?? ""), check: String(d.check ?? "") };
-      };
-      return {
-        task_id: taskId,
-        task_title: reader.get<{ title: string }>("SELECT title FROM tasks WHERE id = ?", taskId)?.title ?? null,
-        criterion_id: String(p.criterion_id),
-        original: detail(p.original),
-        relaxed: detail(p.relaxed),
-        reason: String(p.reason ?? ""),
-        keeps: String(p.keeps ?? ""),
-        at: row.created_at,
-      };
-    });
+    .map((row) => ({ p: JSON.parse(row.payload_json) as Record<string, unknown>, at: row.created_at }));
+}
+
+const criterionRefs = (value: unknown): CriterionRef[] => Array.isArray(value) ? value as CriterionRef[] : [];
+const isAt = (ref: CriterionRef, taskId: unknown, criterionId: unknown): boolean => ref.task_id === taskId && ref.criterion_id === criterionId;
+
+/** Where the criterion at `ref` is after the later records, or null once the Owner dropped it. */
+function followCriterion(ref: CriterionRef, later: readonly CriteriaRecord[]): CriterionRef | null {
+  let current = ref;
+  // One step per plan revision: two criteria that swap places in one replan must not be followed twice.
+  let movedIn: unknown;
+  for (const { p } of later) {
+    if ((movedIn !== undefined && p.base_plan_revision === movedIn) || !isAt(current, p.task_id, p.criterion_id)) continue;
+    if (p.method === "dropped_by_owner") return null;
+    if (p.method === "carried") { current = criterionRefs(p.moved_to)[0] ?? current; movedIn = p.base_plan_revision; }
+  }
+  return current;
+}
+
+/**
+ * The moved criteria that still wait in an unfinished Task. A later replan must keep these (the Owner never saw the
+ * move), with the texts they had before and the time of the latest move.
+ */
+export function movedCriteriaOfWork(reader: LineageReader, workId: string): { task_id: string; criterion_id: string; texts: string[]; moved_at: string }[] {
+  const records = criteriaRecords(reader, workId);
+  const places = new Map<string, CriterionRef>();
+  records.forEach(({ p }, index) => {
+    if (p.method === "carried") return;
+    for (const ref of criterionRefs(p.moved_to)) {
+      const place = followCriterion(ref, records.slice(index + 1));
+      if (place !== null) places.set(JSON.stringify([place.task_id, place.criterion_id]), place);
+    }
+  });
+  return [...places.values()].flatMap((place) => {
+    const status = reader.get<{ status: string }>("SELECT status FROM tasks WHERE id = ?", place.task_id)?.status;
+    if (status === undefined || status === "completed" || status === "cancelled") return [];
+    let ref = place;
+    let movedAt = "";
+    let movedIn: unknown;
+    const texts: string[] = [];
+    for (const { p, at } of [...records].reverse()) {
+      const to = criterionRefs(p.moved_to);
+      if (p.method === "carried") {
+        if ((movedIn === undefined || p.base_plan_revision !== movedIn) && to[0] !== undefined && isAt(ref, to[0].task_id, to[0].criterion_id)) {
+          ref = { task_id: String(p.task_id), criterion_id: String(p.criterion_id) };
+          movedIn = p.base_plan_revision;
+        }
+      } else if (p.method === "dropped_by_owner") {
+        if (isAt(ref, p.task_id, p.criterion_id)) break;
+      } else if (to.some((target) => isAt(ref, target.task_id, target.criterion_id))) {
+        movedAt ||= at;
+        texts.push(String((p.original as { text?: unknown } | undefined)?.text ?? ""));
+        ref = { task_id: String(p.task_id), criterion_id: String(p.criterion_id) };
+      }
+    }
+    return [{ task_id: place.task_id, criterion_id: place.criterion_id, texts, moved_at: movedAt }];
+  });
+}
+
+/**
+ * Every criteria.relaxed record of the Work, oldest first, with the Task title. A "carried" record is not listed:
+ * it only says where a moved criterion went ({task_id, criterion_id} -> moved_to[0]), which moved_to follows.
+ */
+export function criteriaRelaxationsOfWork(reader: LineageReader, workId: string): JsonObject[] {
+  const records = criteriaRecords(reader, workId);
+  const currentTarget = (ref: CriterionRef): JsonObject => {
+    const task = reader.get<{ status: string; acceptance: string; acceptance_criteria_json: string | null }>(
+      "SELECT status, acceptance, acceptance_criteria_json FROM tasks WHERE id = ?", ref.task_id);
+    const criterion = task ? readStoredAcceptanceCriteria(task.acceptance_criteria_json, task.acceptance).find((entry) => entry.id === ref.criterion_id) : undefined;
+    return {
+      task_id: ref.task_id,
+      criterion_id: ref.criterion_id,
+      status: task?.status ?? null,
+      ...(criterion === undefined ? {} : {
+        text: criterion.text, kind: criterion.kind ?? "work_check", check: criterion.check,
+        requirement: criterionRequirement(criterion), origin: (criterion.origin ?? null) as JsonObject | null,
+      }),
+    };
+  };
+  return records.flatMap(({ p, at }, index) => {
+    if (p.method === "carried") return [];
+    // A moved criterion the Owner dropped afterwards has no place any more.
+    const places = criterionRefs(p.moved_to).flatMap((ref) => followCriterion(ref, records.slice(index + 1)) ?? []);
+    const taskId = String(p.task_id);
+    const detail = (value: unknown): JsonObject => {
+      const d = (value ?? {}) as Record<string, unknown>;
+      return { text: String(d.text ?? ""), check: String(d.check ?? "") };
+    };
+    return {
+      task_id: taskId,
+      task_title: reader.get<{ title: string }>("SELECT title FROM tasks WHERE id = ?", taskId)?.title ?? null,
+      criterion_id: String(p.criterion_id),
+      original: detail(p.original),
+      relaxed: detail(p.relaxed),
+      reason: String(p.reason ?? ""),
+      keeps: String(p.keeps ?? ""),
+      at,
+      ...(p.method === undefined ? {} : { method: String(p.method) }),
+      ...(p.owner_criterion === undefined ? {} : { owner_criterion: p.owner_criterion === true }),
+      ...(places.length === 0 ? {} : { moved_to: places.map(currentTarget) }),
+      ...(p.added_depends_on === undefined ? {} : { added_depends_on: p.added_depends_on as string[] }),
+      ...(p.owner_quote === undefined ? {} : { owner_quote: String(p.owner_quote) }),
+    };
+  });
 }
 
 /** Counted recoveries per kind over the whole Work, for the completion report. */
@@ -685,4 +804,43 @@ export function autoRecoveryCountsOfWork(reader: LineageReader, workId: string):
     workId,
   )) counts[row.kind] = row.used;
   return counts;
+}
+
+const OWL_DECISION_LINES_MAX = 3;
+const OWL_DECISION_FIELD_MAX = 160;
+
+const OWL_DECISION_TEXT: Readonly<Record<OwnerLanguage, {
+  readonly heading: (count: number) => string;
+  readonly reason: (reason: string) => string;
+  readonly more: (count: number) => string;
+}>> = {
+  ja: {
+    heading: (count) => `進め方で Owl が決めたこと: ${count} 件`,
+    reason: (reason) => `（理由: ${reason}）`,
+    more: (count) => `ほか ${count} 件は Work の画面で見られます。`,
+  },
+  en: {
+    heading: (count) => `Decided by Owl on how to proceed: ${count}`,
+    reason: (reason) => ` (reason: ${reason})`,
+    more: (count) => `See the Work screen for ${count} more.`,
+  },
+};
+
+/** The lines the completion report carries; [] when Owl decided nothing. */
+export function owlDecisionLines(reader: LineageReader, workId: string, language: OwnerLanguage): string[] {
+  const t = OWL_DECISION_TEXT[language];
+  // dropped_by_owner is the Owner's own decision; carried records are already left out of the list.
+  const decided = criteriaRelaxationsOfWork(reader, workId)
+    .filter((record) => record.method !== "dropped_by_owner")
+    // Stable sort: the Owner's criteria first, oldest first within each group.
+    .sort((a, b) => Number(b.owner_criterion === true) - Number(a.owner_criterion === true));
+  if (decided.length === 0) return [];
+  const field = (value: unknown): string => oneLine(String(value), OWL_DECISION_FIELD_MAX);
+  const rest = decided.length - OWL_DECISION_LINES_MAX;
+  return [
+    t.heading(decided.length),
+    ...decided.slice(0, OWL_DECISION_LINES_MAX).map((record) =>
+      `- ${record.task_title ? `${String(record.task_title)}: ` : ""}${field(record.keeps)}${t.reason(field(record.reason))}`),
+    ...(rest > 0 ? [t.more(rest)] : []),
+  ];
 }

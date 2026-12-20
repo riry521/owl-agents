@@ -6360,6 +6360,25 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /api/v1/settings/provider-models/refresh:
+    post:
+      operationId: refreshProviderModels
+      summary: Re-read the model lists of all providers now
+      security:
+        - ownerBearer: []
+      responses:
+        '200':
+          description: Current models by provider id, and the providers that could not be refreshed (their previous lists are kept).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProviderModelsRefreshResponse'
+        '401':
+          description: Unauthorized.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/v1/settings/provider-models/{id}:
     put:
       operationId: setProviderModels
@@ -16161,6 +16180,24 @@ components:
           $ref: '#/components/schemas/RequestId'
         data:
           $ref: '#/components/schemas/ProviderModelsMap'
+      additionalProperties: false
+    ProviderModelsRefreshResponse:
+      type: object
+      required: [request_id, data]
+      properties:
+        request_id:
+          $ref: '#/components/schemas/RequestId'
+        data:
+          type: object
+          required: [models, failed_providers]
+          properties:
+            models:
+              $ref: '#/components/schemas/ProviderModelsMap'
+            failed_providers:
+              type: array
+              items:
+                type: string
+          additionalProperties: false
       additionalProperties: false
     UpdateProviderModelsCommand:
       allOf:

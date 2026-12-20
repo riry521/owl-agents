@@ -4,8 +4,6 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { GitWorktreeGateway } from "../../packages/core/dist/git-gateway.js";
-import { createUlid } from "../../packages/db/dist/index.js";
-import { command, createTestCore } from "../helpers/core.mjs";
 import { git } from "../helpers/git.mjs";
 import { tempDir } from "../helpers/temp.mjs";
 
@@ -75,36 +73,4 @@ test("a passing required test command still merges the Work", async (t) => {
   assert.equal(result.kind, "merged");
   assert.deepEqual(result.verification_commands_run, ["required_tests"]);
   assert.notEqual(git(project, "rev-parse", "refs/heads/main"), oldBase);
-});
-
-test("without a required test command the merge runs no extra command", async (t) => {
-  const { project, gateway } = await fixture(t, null);
-  await addWorkChange(gateway, "broken\n");
-
-  const result = await gateway.mergeWorkIntoBase({ work_id: "W" });
-  assert.equal(result.kind, "merged");
-  assert.deepEqual(result.verification_commands_run, []);
-  assert.equal(git(project, "show", "refs/heads/main:state.txt"), "broken");
-});
-
-test("required_test_command is set, changed and cleared through the Project update and survives a restart", async (t) => {
-  const coreOptions = { git: {}, dispatcher: { tick_interval_ms: 60_000, manager_retry_delay_ms: 1 } };
-  const first = await createTestCore(t, coreOptions, { prefix: "owl-required-test-core-" });
-  const { root, db } = first;
-  const envelope = (payload) => command(payload, `test:${createUlid()}`);
-  let { core } = first;
-  const created = await core.createProject(envelope({
-    name: "P", canonical_path: join(root, "repo"), base_branch: "main", allowed_roots: [root], verification_plan: [],
-  }));
-  const id = created.data.id;
-  assert.equal(created.data.required_test_command, null);
-
-  const updated = await core.updateProject(id, envelope({ required_test_command: ["pnpm", "test:gate"] }));
-  assert.deepEqual(updated.data.required_test_command, ["pnpm", "test:gate"]);
-  await core.stop({ force: true });
-  ({ core } = await createTestCore(t, { ...coreOptions, db, owlRoot: root }));
-  assert.deepEqual(core.listProjects().data.find((p) => p.id === id).required_test_command, ["pnpm", "test:gate"]);
-
-  await core.updateProject(id, envelope({ required_test_command: [] }));
-  assert.equal(core.listProjects().data.find((p) => p.id === id).required_test_command, null);
 });

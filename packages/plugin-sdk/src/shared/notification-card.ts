@@ -427,11 +427,16 @@ export function formatWorkCompletionSummary(payload: Record<string, unknown>, la
     const duration = formatDuration(durationMs, language);
     parts.push(language === "ja" ? `所要 ${duration}` : taskCount === null ? `Took ${duration}` : duration);
   }
-  const relaxed = Array.isArray(payload.criteria_relaxations) ? payload.criteria_relaxations.length : 0;
-  const relaxedLine = relaxed === 0 ? null
-    : language === "ja" ? `緩めた受け入れ条件: ${relaxed} 件。Work の画面で見られます。` : `Relaxed acceptance criteria: ${relaxed}. See the Work screen.`;
-  const lines = [...(parts.length === 0 ? [] : [language === "ja" ? parts.join("・") : parts.join(" · ")]), ...(relaxedLine ? [relaxedLine] : []), ...goalShortfallLines(payload, language)];
+  const lines = [...(parts.length === 0 ? [] : [language === "ja" ? parts.join("・") : parts.join(" · ")]), ...owlDecisionCardLines(payload, language), ...goalShortfallLines(payload, language)];
   return lines.length === 0 ? null : lines.join("\n");
+}
+
+/** Core writes these lines; a payload from before it did carries only the relaxed criteria, shown as a count. */
+function owlDecisionCardLines(payload: Record<string, unknown>, language: OwlLanguage): string[] {
+  if (Array.isArray(payload.owl_decision_lines)) return payload.owl_decision_lines.filter((line): line is string => typeof line === "string");
+  const relaxed = Array.isArray(payload.criteria_relaxations) ? payload.criteria_relaxations.length : 0;
+  if (relaxed === 0) return [];
+  return [language === "ja" ? `緩めた受け入れ条件: ${relaxed} 件。Work の画面で見られます。` : `Relaxed acceptance criteria: ${relaxed}. See the Work screen.`];
 }
 
 /** The goals not met: the count line first, so a body cut by BODY_MAX still keeps it; goals met later are counted on one more line. */

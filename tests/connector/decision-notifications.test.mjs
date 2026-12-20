@@ -216,6 +216,8 @@ test("Slack connector subscribes to events Core actually emits and notifies work
   assert.ok(subscribed.includes("provider.paused"));
   assert.ok(subscribed.includes("provider.resumed"));
   assert.equal(subscribed.includes("work.failed"), false, "Core never emits work.failed");
+  assert.equal(subscribed.includes("provider.pause_updated"), false);
+  assert.equal(subscribed.includes("provider.resume_attempted"), false);
 
   const posts = [];
   connector.web = { chat: { postMessage: async (message) => posts.push(message) } };
@@ -332,7 +334,7 @@ function decisionCancelled(overrides = {}) {
   }, { work_id: WORK_ID });
 }
 
-test("Slack posts a follow-up for decision.resolved with the answer text", async () => {
+test("Slack posts a follow-up for decision.resolved with the answer text, and for decision.cancelled naming the reason", async () => {
   const { posts, client } = slackClient();
   await sendSlackNotification(client, decisionResolved(), [{ channelId: "C-NOTIFICATIONS" }]);
   assert.equal(posts.length, 1);
@@ -340,14 +342,12 @@ test("Slack posts a follow-up for decision.resolved with the answer text", async
   const blocks = posts[0].attachments[0].blocks;
   assert.match(blocks.find((block) => block.type === "section").text.text, /B案で進めます/u);
   assert.match(blocks.find((block) => block.type === "context").elements[0].text, /WORK1.*DECIS1/u);
-});
 
-test("Slack posts a follow-up for decision.cancelled naming the reason", async () => {
-  const { posts, client } = slackClient();
-  await sendSlackNotification(client, decisionCancelled(), [{ channelId: "C-NOTIFICATIONS" }]);
-  assert.equal(posts.length, 1);
-  assert.match(posts[0].text, /取り消されました/u);
-  assert.match(posts[0].attachments[0].blocks.find((block) => block.type === "section").text.text, /Workが中止されたため/u);
+  const { posts: cancelledPosts, client: cancelledClient } = slackClient();
+  await sendSlackNotification(cancelledClient, decisionCancelled(), [{ channelId: "C-NOTIFICATIONS" }]);
+  assert.equal(cancelledPosts.length, 1);
+  assert.match(cancelledPosts[0].text, /取り消されました/u);
+  assert.match(cancelledPosts[0].attachments[0].blocks.find((block) => block.type === "section").text.text, /Workが中止されたため/u);
 
   const { posts: posts2, client: client2 } = slackClient();
   await sendSlackNotification(client2, decisionCancelled({ reason: "task_superseded" }), [{ channelId: "C-NOTIFICATIONS" }]);
@@ -370,31 +370,6 @@ test("Discord posts a follow-up for decision.resolved and decision.cancelled", a
   assert.equal(cancelled.title, "🚫 取り消されました");
   assert.equal(cancelled.fields[0].name, "理由");
   assert.match(cancelled.fields[0].value, /Workが中止されたため/u);
-});
-
-test("Slack and Discord connectors subscribe to decision.resolved and decision.cancelled", async () => {
-  const slack = slackConnector();
-  let slackTypes = null;
-  slack.core.subscribeEvents = async (types) => { slackTypes = types; };
-  slack.socket.on = () => slack.socket;
-  slack.socket.start = async () => ({ ok: true });
-  slack.socket.disconnect = async () => {};
-  await slack.start();
-  assert.ok(slackTypes.includes("decision.resolved"));
-  assert.ok(slackTypes.includes("decision.cancelled"));
-  await slack.stop();
-
-  const discord = discordConnector();
-  let discordTypes = null;
-  discord.core.subscribeEvents = async (types) => { discordTypes = types; };
-  discord.client.login = async () => "ok";
-  discord.client.destroy = async () => {};
-  await discord.start();
-  assert.ok(discordTypes.includes("decision.resolved"));
-  assert.ok(discordTypes.includes("decision.cancelled"));
-  assert.ok(discordTypes.includes("provider.paused"));
-  assert.ok(discordTypes.includes("provider.resumed"));
-  await discord.stop();
 });
 
 // --- decision.resolved / decision.cancelled edit the original notice in place ---
@@ -496,12 +471,10 @@ test("Slack notifies work.paused and work.reopened, including the reason given",
   assert.equal(posts2.length, 1);
   assert.match(posts2[0].text, /🔄 再オープンしました: Work 9WORK1/u);
   assert.match(posts2[0].attachments[0].blocks.find((block) => block.type === "section" && block.text.text.includes("理由")).text.text, /追加対応が必要なため/u);
-});
 
-test("Slack notifies work.paused without a reason line when none was given", async () => {
-  const { posts, client } = slackClient();
-  await sendSlackNotification(client, workPaused({ reason: "" }), [{ channelId: "C-NOTIFICATIONS" }]);
-  assert.equal(posts[0].text, "⏸️ 一時停止しました: Work 9WORK1");
+  const { posts: posts3, client: client3 } = slackClient();
+  await sendSlackNotification(client3, workPaused({ reason: "" }), [{ channelId: "C-NOTIFICATIONS" }]);
+  assert.equal(posts3[0].text, "⏸️ 一時停止しました: Work 9WORK1", "no reason line when none was given");
 });
 
 test("Discord notifies work.paused and work.reopened, including the reason given", async () => {
@@ -531,6 +504,8 @@ test("Slack and Discord connectors subscribe to work.paused and work.reopened, a
   await slack.start();
   assert.ok(slackTypes.includes("work.paused"));
   assert.ok(slackTypes.includes("work.reopened"));
+  assert.ok(slackTypes.includes("decision.resolved"));
+  assert.ok(slackTypes.includes("decision.cancelled"));
 
   const posts = [];
   slack.web = { chat: { postMessage: async (message) => posts.push(message) } };
@@ -549,6 +524,8 @@ test("Slack and Discord connectors subscribe to work.paused and work.reopened, a
   await discord.start();
   assert.ok(discordTypes.includes("work.paused"));
   assert.ok(discordTypes.includes("work.reopened"));
+  assert.ok(discordTypes.includes("decision.resolved"));
+  assert.ok(discordTypes.includes("decision.cancelled"));
   assert.ok(discordTypes.includes("provider.paused"));
   assert.ok(discordTypes.includes("provider.resumed"));
 

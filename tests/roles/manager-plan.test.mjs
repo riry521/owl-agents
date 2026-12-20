@@ -64,10 +64,10 @@ test("every manager mode prompt explains work.advisor_backlog linked and dismiss
   }
 });
 
-test("replan prompt asks for a criteria_relaxations entry per changed Manager criterion of acceptance_defects and keeps verification off moving branches", () => {
+test("replan prompt asks for a criteria_relaxations entry per repaired criterion of acceptance_defects and keeps verification off moving branches", () => {
   const prompt = buildManagerPrompt({ work: { id: "w", title: "T" }, mode: "replan", context: {} }, "en");
-  assert.match(prompt, /write one auto_recovery\.criteria_relaxations entry \(criterion_id, reason, keeps\) for each criterion with origin manager that you change/);
+  assert.match(prompt, /Write one auto_recovery\.criteria_relaxations entry \(criterion_id, reason, keeps, moved_to\) for each named criterion you repair/);
   assert.match(prompt, /Apart from rewriting criteria listed in acceptance_defects, in every other case auto_recovery\.criteria_relaxations is \[\]/);
   assert.match(prompt, /must not depend on a branch that keeps moving/);
-  assert.match(prompt, /into a goal criterion \(requirement goal\), or change it into a check the Task itself can run, such as a stub, a fixture or a unit test/);
+  assert.match(prompt, /may also become a goal criterion \(requirement goal\) or a check the Task itself can run, such as a stub, a fixture or a unit test/);
 });

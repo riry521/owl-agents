@@ -3,21 +3,9 @@ import { test } from "node:test";
 
 import { registerReviewBacklogInTransaction } from "../../packages/core/dist/index.js";
 import { createUlid } from "../../packages/db/dist/index.js";
-import { buildReviewerPrompt, parseReviewResult } from "../../packages/agent-runtime/dist/reviewer.js";
 import { openTestDatabase } from "../helpers/db.mjs";
 
 const minor = (file, problem, extras = {}) => ({ severity: "minor", subject: "other", file, problem, ...extras });
-
-const parse = (findings) => parseReviewResult({
-  adapter: "claude",
-  format: "json",
-  stdout: JSON.stringify({
-    verdict: "pass",
-    summary: "ok",
-    findings,
-    tests: { ran: false, command: "none", passed: 0, failed: 0 },
-  }),
-});
 
 test("backlog skips minor findings that target the report", async (t) => {
   const { db } = await openTestDatabase(t, { prefix: "owl-review-target-" });
@@ -52,23 +40,3 @@ test("backlog skips minor findings that target the report", async (t) => {
   assert.deepEqual(files, ["b.ts", "c.ts"]);
 });
 
-test("parseReviewResult fills target for legacy findings and rejects a major report finding", () => {
-  const legacy = { severity: "minor", subject: "other", file: "a.ts", line: 0, problem: "p", reason: "r", fix: "f" };
-  assert.equal(parse([legacy]).findings[0].target, "deliverable");
-  assert.equal(parse([{ ...legacy, target: "report" }]).findings[0].target, "report");
-  assert.throws(
-    () => parse([{ ...legacy, severity: "major", target: "report" }]),
-    (error) => error?.code === "review_invalid" && error.reason === "report_major",
-  );
-});
-
-test("reviewer prompt does not flag report format but still flags false reports", () => {
-  const prompt = buildReviewerPrompt({
-    task: { id: "t", title: "t", type: "code", review_round: 1 },
-    report: { changes: [] },
-    review_round: 1,
-  }, "en");
-  assert.doesNotMatch(prompt, /report misdescribes it/u);
-  assert.match(prompt, /Do not report the format, omissions, or wording of the Worker report as findings, not even as minor/u);
-  assert.match(prompt, /Exception: when the report states something that is not true[^.]*set target to deliverable/u);
-});

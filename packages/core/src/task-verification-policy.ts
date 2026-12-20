@@ -5,6 +5,7 @@ import { matchesGlobWithDots } from "./glob.js";
 import type { TestRunUnit } from "@owl/shared/test-run-settings";
 import {
   DEFAULT_VERIFICATION_POLICY_SETTINGS,
+  TEST_RUN_CHECK_PREFIX,
   VERIFICATION_POLICY_SETTINGS_KEY,
   readVerificationPolicySettings,
   type PolicyCommand,
@@ -95,8 +96,17 @@ export interface TypePolicyInput {
   /** Files Core's own test run already judged; those are not started again and carry no output. */
   /** Set only when the Project's own test_run resolved to an explicit off; no test runner is started then. */
   projectTestRun?: { enabled: false; reason: string } | { enabled: true; cwd: string; mode?: "per_file" | "whole" | "off"; unit?: TestRunUnit; file_argv?: readonly string[]; whole_argv?: readonly string[]; test_patterns?: readonly string[] };
+  /** The report's verification.checks; a Task that deleted its tests has no test run for Core to find, so a marked passed check stands in. */
+  reportedChecks?: readonly unknown[];
   coreTestRun?: { reason?: string | null; run_id: string | null; mode?: "full" | "selected"; passed_files: readonly string[]; failed_files: readonly string[]; test_files?: { passed: readonly string[]; failed: readonly string[] } };
 }
+
+/** True when a check named with the test-run mark passed with evidence and no check failed. */
+export const reportsTestRun = (checks: readonly unknown[] | undefined): boolean => {
+  const list = (checks ?? []).filter((c): c is Record<string, unknown> => c !== null && typeof c === "object");
+  return list.every((c) => c.status !== "failed")
+    && list.some((c) => c.status === "passed" && typeof c.name === "string" && c.name.startsWith(TEST_RUN_CHECK_PREFIX) && typeof c.evidence === "string" && c.evidence.trim() !== "");
+};
 
 const DELETE_ACTIONS = new Set(["delete", "deleted", "remove", "removed"]);
 
@@ -383,6 +393,7 @@ export async function evaluateTaskTypePolicy(input: TypePolicyInput): Promise<Ty
     record({ command_id: "policy:test", passed: true, detail: `Core selected test run${core.run_id ? ` ${core.run_id}` : ""} passed ${core.passed_files.length} related test file(s).` });
     executed += 1;
   }
-  if (executed === 0 && result.passed) unchecked("code_unchecked", "No changed file matches a configured code checker or test runner.");
+  if (executed === 0 && result.passed && reportsTestRun(input.reportedChecks)) record({ command_id: "policy:test", passed: true, detail: "The report records a passing test run." });
+  else if (executed === 0 && result.passed) unchecked("code_unchecked", `No changed file matches a configured code checker or test runner. If you deleted your tests, record the run made before deleting as a verification.checks entry named "${TEST_RUN_CHECK_PREFIX}<command>" with status passed and an evidence.`);
   return result;
 }

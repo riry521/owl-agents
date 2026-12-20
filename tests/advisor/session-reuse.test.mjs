@@ -823,6 +823,28 @@ test("a driver that ignores, rejects or refuses interrupt is retried and then st
   }
 });
 
+test("a turn queued behind a force-stopped turn runs on a replacement session instead of failing", async (t) => {
+  const originalWarn = console.warn;
+  console.warn = () => {};
+  t.after(() => { console.warn = originalWarn; });
+  const stuck = fakeProviderSession(905, { holdTurns: 1, interruptWith: async () => true, exitOnStop: true });
+  const fresh = fakeProviderSession(906);
+  const live = await createLiveRuntime(t, [stuck, fresh], { runtimeConfig: quickInterrupts });
+  const session = await live.runtime.ensureSession(live.ownerId, live.conversationId);
+  const running = await live.sendTurn(session.id, "long question");
+  await waitFor(() => stuck.sent.length === 1, { message: "send" });
+  const queued = await live.sendTurn(session.id, "next question");
+
+  assert.equal((await live.runtime.interruptTurn(session.id)).status, "interrupting");
+  await waitFor(() => live.replies.length === 2, { message: "both replies" });
+
+  assert.deepEqual(stuck.stopReasons[0], "interrupt_timeout");
+  assert.equal(live.turnRow(running).status, "completed");
+  assert.equal(live.turnRow(queued).status, "completed");
+  assert.equal(live.replies[1].reply, "reply from 906");
+  assert.deepEqual(live.errors, []);
+});
+
 test("a stop requested during preparation ends the turn as interrupted without sending it", async (t) => {
   let releaseCompose;
   const gate = new Promise((resolveGate) => { releaseCompose = resolveGate; });
@@ -938,7 +960,8 @@ test("the window keeps the latest activity and shows it to its conversation only
   assert.deepEqual(live.runtime.getActivity(one.id, "other-conversation"), { state: null, tool_name: null, background_count: 2 });
 });
 
-test("an activity update after the turn reaches the window", async (t) => {
+test("activity after the turn reaches the window, is absent without reports and is forgotten with the driver", async (t) => {
+{ // an activity update after the turn reaches the window
   const live = await createLiveRuntime(t, [fakeProviderSession(742)]);
   const one = await live.runtime.ensureSession(live.ownerId, live.conversationId);
   const [request] = live.createRequests;
@@ -948,15 +971,15 @@ test("an activity update after the turn reaches the window", async (t) => {
   assert.equal(live.runtime.getActivity(one.id, live.conversationId).background_count, 0);
   request.on_activity({ state: null, tool_name: null, background_count: 3 });
   assert.equal(live.runtime.getActivity(one.id, live.conversationId).background_count, 3);
-});
+}
 
-test("a driver that never reports gives no activity", async (t) => {
+{ // a driver that never reports gives no activity
   const live = await createLiveRuntime(t, [fakeProviderSession(743)]);
   const one = await live.runtime.ensureSession(live.ownerId, live.conversationId);
   assert.equal(live.runtime.getActivity(one.id, live.conversationId), null);
-});
+}
 
-test("activity is forgotten with the driver", async (t) => {
+{ // activity is forgotten with the driver
   const report = { state: "thinking", tool_name: null, background_count: 1 };
   // Session stop: cleared, and a late report is ignored.
   const stopped = await createLiveRuntime(t, [fakeProviderSession(744)]);
@@ -989,4 +1012,5 @@ test("activity is forgotten with the driver", async (t) => {
   assert.equal(idle.runtime.getActivity(three.id, null), null);
   idleRequest.on_activity(report);
   assert.equal(idle.runtime.getActivity(three.id, null), null);
+}
 });

@@ -32,9 +32,9 @@ export type { DependencyContext, FixContext } from "./context-builder.js";
 
 
 
-function latestFailureEvent(db: ContextReader, taskId: string): { type: string; payload_json: string } | undefined {
-  return db.get<{ type: string; payload_json: string }>(
-    `SELECT type, payload_json FROM events
+function latestFailureEvent(db: ContextReader, taskId: string): { type: string; payload_json: string; sequence: number } | undefined {
+  return db.get<{ type: string; payload_json: string; sequence: number }>(
+    `SELECT type, payload_json, sequence FROM events
       WHERE task_id = ? AND type IN (
         'task.failure.classified', 'agent.crashed', 'verification.completed',
         'review.failed', 'review.passed', 'task.replan_requested', 'task.conflict', '${ACCEPTANCE_DEFECT_EVENT}', '${EXTERNAL_BLOCKER_EVENT}'
@@ -47,6 +47,22 @@ function latestFailureEvent(db: ContextReader, taskId: string): { type: string; 
 /** True when the Task's latest failure is a criteria defect reported by the Worker or Reviewer. */
 export function pendingAcceptanceDefect(db: ContextReader, taskId: string): boolean {
   return latestFailureEvent(db, taskId)?.type === ACCEPTANCE_DEFECT_EVENT;
+}
+
+/**
+ * True when the Owner answered a Decision blocking this Task after its pending criteria defect. Not the auto-recovery
+ * counting start: an answer about another Task moves that too, and would let a replan lower this Task's criteria.
+ */
+export function ownerAnsweredAcceptanceDefect(db: ContextReader, taskId: string): boolean {
+  const failure = latestFailureEvent(db, taskId);
+  if (failure?.type !== ACCEPTANCE_DEFECT_EVENT) return false;
+  return db.get(
+    `SELECT 1 AS found FROM events
+      WHERE task_id = ? AND type = 'task.attempt_decided' AND sequence > ?
+        AND json_extract(payload_json, '$.event') = 'decision.resolved' AND json_extract(payload_json, '$.from') = 'judgement_waiting'
+      LIMIT 1`,
+    taskId, failure.sequence,
+  ) !== undefined;
 }
 
 /** True when the Task's latest failure is a Worker report of a problem outside the Task (pre_existing / environment). */

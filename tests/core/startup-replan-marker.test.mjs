@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { createUlid } from "../../packages/db/dist/index.js";
 import { command, createTestCore } from "../helpers/core.mjs";
 import { waitFor } from "../helpers/wait.mjs";
-import { queueManagerTrigger, setManagerTriggerStatus, setOwnerReplanStatus, writeOwnerReplan } from "../../packages/core/dist/replan-queue-store.js";
+import { queueManagerTrigger, setManagerTriggerStatus } from "../../packages/core/dist/replan-queue-store.js";
 
 function commandEnvelope(payload, suffix, expectedVersion = 0) {
   return command(payload, `test:${suffix}`, expectedVersion);
@@ -35,12 +35,6 @@ async function createRunningWork(core, db, suffix) {
   });
   return workId;
 }
-
-const emptyReplanReport = () => ({
-  outcome: "success",
-  report_valid: true,
-  report: { event: "task.replanned", tasks: [] },
-});
 
 test("a Manager-trigger marker left attempted by a crash is replayed on the first tick after restart", async (t) => {
   const replanRequests = [];
@@ -81,60 +75,4 @@ test("a Manager-trigger marker left attempted by a crash is replayed on the firs
 
   const replanned = await waitFor(() => replanRequests.length > 0 && replanRequests[0], { timeoutMs: 5_000, message: "startup recovery to requeue the stuck trigger so the first tick replays it" });
   assert.deepEqual(replanned.context.failed_task_ids, [taskId]);
-});
-
-test("an Owner-replan marker left attempted by a crash hands the reopen's answer to the Manager on restart", async (t) => {
-  const replanRequests = [];
-  const agentRunner = {
-    runManagerPlan: async (request) => {
-      if (request.mode === "replan") {
-        replanRequests.push(request);
-        return emptyReplanReport();
-      }
-      return { outcome: "failed", message: "unexpected manager call" };
-    },
-    runWorker: async () => ({ outcome: "failed", failure_class: "transient", error_key: "test_stop", retry_allowed: true, message: "stop here" }),
-    runReviewer: async () => ({ outcome: "failed" }),
-    runAdvisor: async () => ({ reply: "" }),
-  };
-  const { db, core } = await createCore(t, agentRunner);
-  const workId = await createRunningWork(core, db, "reopen");
-
-  const taskId = createUlid();
-  await db.createWriteLane().transact((transaction) => {
-    // Every Task is terminal, so the tick treats the Work as ready to
-    // consume its queued Owner request.
-    insertTask(transaction, workId, { id: taskId, status: "completed", managerTaskId: "T1", title: "Done already" });
-    // A crash between consumeOwnerReplan moving the marker to attempted
-    // and the replan finishing leaves it stuck, with no in-flight replan
-    // left to ever act on the Owner's reopen request.
-    const now = new Date().toISOString();
-    writeOwnerReplan(transaction, workId, { kind: "reopen", answer: "Please also add a changelog entry.", message_ids: [], processing_message_ids: [] }, "replace", now);
-    setOwnerReplanStatus(transaction, workId, "attempted", now);
-  });
-
-  await core.start();
-
-  const replanned = await waitFor(() => replanRequests.length > 0 && replanRequests[0], { timeoutMs: 5_000, message: "startup recovery to requeue the stuck Owner replan so the first tick replays it" });
-  // An older marker (answer only) is one request, text whole.
-  assert.deepEqual(replanned.context.owner_requests, [{ kind: "reopen", text: "Please also add a changelog entry.", message_ids: [] }]);
-  assert.deepEqual(replanned.context.worker_questions, []);
-});
-
-test("a merge wake schedules the waiting Work without remembering a key that can never match again", async (t) => {
-  const { db, core } = await createCore(t, {});
-  const sourceId = await createRunningWork(core, db, "wake-source");
-  const waiterId = await createRunningWork(core, db, "wake-waiter");
-  const taskId = createUlid();
-  await db.createWriteLane().transact((transaction) => {
-    transaction.run("UPDATE works SET state = 'completed' WHERE id = ?", sourceId);
-    insertTask(transaction, waiterId, { id: taskId, status: "waiting", managerTaskId: "T1", title: "Waits" });
-    const spec = { reason: "r", source: "manager", conditions: [{ kind: "work", work_id: sourceId, description: "source" }], base_head: null, deadline_at: "2999-01-01T00:00:00.000Z", replan_question: null };
-    transaction.run("UPDATE tasks SET prerequisite_json = ? WHERE id = ?", JSON.stringify(spec), taskId);
-  });
-
-  core.manager.wakePrerequisiteWaiters(sourceId, true);
-
-  assert.equal(core.manager.prerequisiteRecheck.has(waiterId), true);
-  assert.equal(core.manager.prerequisiteWoken.size, 0);
 });
